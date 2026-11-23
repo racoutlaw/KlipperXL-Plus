@@ -121,6 +121,75 @@ static struct {
 static struct task_wake rs485_wake;
 
 /****************************************************************
+ * Autonomous Dwarf polling (protocol 3)
+ *
+ * The XLBuddy runs the Dwarf schedule itself, the way stock Prusa
+ * firmware runs its puppy bus (src/puppies/puppy_task.cpp:101-195: the
+ * selected Dwarf is pulled again while its FIFO has more, the others
+ * take turns; the host is never asked).  Protocol 2 needed one host
+ * command per bus exchange, so every exchange waited for klippy's
+ * Python loop: on 11/22 a cancelled object's arcs (~0.2 s of work) left
+ * all five Dwarfs unpolled for 0.21-0.24 s, T0's transmit buffer
+ * overflowed and its heater update reached it 77 ms late ("Timer too
+ * close").  Here the host only queues Klipper blocks per Dwarf
+ * (serial_bridge_send) and receives every reply unasked
+ * (serial_bridge_read chunks closed by serial_bridge_end).  Bus timing
+ * (FRAME_GAP_US, RX_BYTE_GAP_US, ...) is unchanged.
+ *
+ * Host commands (protocol 2 commands keep working alongside):
+ *   serial_bridge_poll dwarf interval_us  - poll this Dwarf at most this
+ *       far apart (0 = off, its queue dropped); dwarf 0 = all off.  Has
+ *       to be repeated within AUTO_LEASE_US or polling stops by itself.
+ *   serial_bridge_send dwarf flags data   - last chunk of a block (after
+ *       serial_bridge_append), queued; flags are echoed in the end msg.
+ *   serial_bridge_exclusive dwarf         - 0 serve all, 1-5 only that
+ *       Dwarf, 0x80|n only the blocks the host queued for Dwarf n (no
+ *       polls of our own: its clock connect), 255 none (the host holds
+ *       the bus, eg a Dwarf boot).
+ *   serial_bridge_stats dwarf             - counters, gap_max reset.
+ ****************************************************************/
+
+#define AUTO_FIFO         16      // blocks per Dwarf; serialqueue keeps <= 12
+                                  // unacked (MAX_PENDING_BLOCKS)
+#define AUTO_BLOCK_MAX    66      // optional 0x7e + a 64 B block
+#define AUTO_LEASE_US     5000000 // polling stops 5 s after the last renewal
+#define AUTO_MORE         96      // reply this big: poll again at once - the
+                                  // host's poll_margin * reply cap (0.5 * 192,
+                                  // serial_bridge.py _service), stock's "more"
+#define AUTO_RATE_US      1000000 // byte rate measured over >= 1 s
+#define EXCL_NONE         255
+#define EXCL_DWARF        0x7f    // serial_bridge_exclusive: the Dwarf served
+#define EXCL_SENDS_ONLY   0x80    // ...and only the blocks the host queued
+
+struct auto_dwarf {
+    uint8_t blk[AUTO_FIFO][AUTO_BLOCK_MAX];
+    uint8_t len[AUTO_FIFO], flags[AUTO_FIFO];
+    uint32_t queued_at[AUTO_FIFO];
+    uint8_t head, count;
+    uint32_t interval;            // ticks, 0 = off
+    uint32_t next_poll, lease_end;
+    uint32_t last_service;
+    uint8_t have_service;
+    uint32_t rate_start, rate_bytes, rate;     // rate in B/s
+    // stats (serial_bridge_stats)
+    uint32_t polls, sends, drops, full, bytes, gap_max, tx_fail;
+};
+
+static struct {
+    struct auto_dwarf d[NUM_DWARFS];
+    uint8_t exclusive;
+    uint8_t rr;                   // round-robin start for equal due times
+    uint8_t active_dwarf;         // 1-5 while job runs, 0 = none
+    uint8_t active_flags;
+    uint8_t timer_armed;
+    struct timer timer;           // wakes the task when a poll falls due
+} au;
+
+static struct job auto_job;
+// serial_bridge_exclusive_sync is answered once no exchange is on the bus
+static uint8_t excl_sync_pending;
+
+/****************************************************************
  * CRC16 (MODBUS, init 0xFFFF) - used to check bed / bootloader replies
  ****************************************************************/
 
@@ -328,14 +397,11 @@ rs485_event(struct timer *t)
     return SF_RESCHEDULE;
 }
 
-// Start the next queued job if the engine is free (irqs must be disabled)
+// Start job j on the idle engine (irqs must be disabled)
 static void
-job_start_next(void)
+job_begin(struct job *j)
 {
-    if (rs.state != ST_IDLE || !rs.q_count)
-        return;
-    rs.active = &rs.queue[rs.q_head];
-    struct job *j = rs.active;
+    rs.active = j;
     if (j->kind == JOB_BRIDGE) {
         rs.first_byte_us = BRIDGE_FIRST_US;
         rs.cap_us = BRIDGE_CAP_US;
@@ -351,6 +417,195 @@ job_start_next(void)
     rs.state = ST_QUIET;
     rs.phase_start = rs.last_rx_change = timer_read_time();
     timer_start(POLL_US);
+}
+
+// Start the next host-queued job if the engine is free (irqs must be
+// disabled).  Host jobs (protocol 2 bridge writes, bed MODBUS, bootloader
+// frames) go before autonomous polling: the host is waiting for them.
+static void
+job_start_next(void)
+{
+    if (rs.state != ST_IDLE || !rs.q_count)
+        return;
+    au.active_dwarf = 0;
+    job_begin(&rs.queue[rs.q_head]);
+}
+
+/****************************************************************
+ * Autonomous polling - scheduling (task context)
+ ****************************************************************/
+
+static uint_fast8_t
+auto_timer_event(struct timer *t)
+{
+    au.timer_armed = 0;
+    sched_wake_task(&rs485_wake);
+    return SF_DONE;
+}
+
+// Wake the task `delay` ticks from now.  Never less than POLL_US ahead:
+// sched_add_timer() shuts the MCU down ("Timer too close") for a timer
+// that is already in the past when it is added (src/sched.c).
+static void
+auto_arm(uint32_t delay)
+{
+    if (delay < timer_from_us(POLL_US))
+        delay = timer_from_us(POLL_US);
+    irqstatus_t flag = irq_save();
+    if (au.timer_armed)
+        sched_del_timer(&au.timer);
+    au.timer.func = auto_timer_event;
+    au.timer.waketime = timer_read_time() + delay;
+    au.timer_armed = 1;
+    sched_add_timer(&au.timer);
+    irq_restore(flag);
+}
+
+static void
+auto_disarm(void)
+{
+    irqstatus_t flag = irq_save();
+    if (au.timer_armed)
+        sched_del_timer(&au.timer);
+    au.timer_armed = 0;
+    irq_restore(flag);
+}
+
+static void
+auto_dwarf_off(struct auto_dwarf *a)
+{
+    a->interval = 0;
+    a->head = a->count = 0;
+}
+
+// Pick the Dwarf whose turn is most overdue - a queued block is due from
+// the moment it was queued, a poll at next_poll - and start its exchange.
+// Otherwise arm the timer for the next poll.  Called with the engine idle.
+static void
+auto_start(void)
+{
+    if (rs.q_count || rs.state != ST_IDLE || au.exclusive == EXCL_NONE)
+        return;
+    uint32_t now = timer_read_time();
+    int best = -1, have_wake = 0;
+    int32_t best_late = 0, next_wait = 0;
+    for (int k = 0; k < NUM_DWARFS; k++) {
+        int i = (au.rr + k) % NUM_DWARFS;
+        struct auto_dwarf *a = &au.d[i];
+        if (!a->interval)
+            continue;
+        // The clock is 32 bits (25.6 s at 168 MHz); a lease ends at most
+        // AUTO_LEASE_US ahead, so anything else has ended (also after a
+        // wrap)
+        uint32_t lease_left = a->lease_end - now;
+        if (lease_left > timer_from_us(AUTO_LEASE_US)) {
+            auto_dwarf_off(a);          // host gone quiet: stop polling
+            continue;
+        }
+        if (au.exclusive && (au.exclusive & EXCL_DWARF) != i + 1)
+            continue;
+        // "Sends only": while klippy takes a Dwarf's first clock samples
+        // (serial_bridge.py _guard_clock_connect) a poll of our own in
+        // flight would hold a clock query back by one exchange + the frame
+        // gap - measured 11/23: a sample 3.5 ms late, estimate 59.6 MHz.
+        // Every queued block's exchange drains the Dwarf anyway.
+        if ((au.exclusive & EXCL_SENDS_ONLY) && !a->count)
+            continue;
+        uint32_t due = a->count ? a->queued_at[a->head] : a->next_poll;
+        int32_t late = now - due;
+        // A due time is never more than the 1 s interval cap ahead
+        // (queued_at <= now, next_poll <= now + interval): "ahead" by more
+        // means it is more than 12.8 s overdue and the compare wrapped -
+        // after a long hold of the bus (boot retries, exclusive).
+        if (late < -(int32_t)timer_from_us(1100000)) {
+            a->next_poll = now;
+            late = 0x3fffffff;
+        }
+        if (late >= 0) {
+            if (best < 0 || late > best_late) {
+                best = i;
+                best_late = late;
+            }
+        } else if (!have_wake || -late < next_wait) {
+            have_wake = 1;
+            next_wait = -late;
+        }
+    }
+    if (best < 0) {
+        if (have_wake)
+            auto_arm(next_wait);
+        return;
+    }
+    auto_disarm();
+    au.rr = (best + 1) % NUM_DWARFS;
+    struct auto_dwarf *a = &au.d[best];
+    struct job *j = &auto_job;
+    j->kind = JOB_BRIDGE;
+    j->dwarf = best + 1;
+    j->tx[0] = 0x80 | (best + 1);
+    if (a->count) {
+        uint8_t h = a->head;
+        memcpy(&j->tx[1], a->blk[h], a->len[h]);
+        j->tx_len = 1 + a->len[h];
+        au.active_flags = a->flags[h];
+        a->head = (h + 1) % AUTO_FIFO;
+        a->count--;
+        a->sends++;
+    } else {
+        // A bare sync byte: the Dwarf's parser drops it without a nak
+        // (src/command.c:312-316) and the Dwarf may talk (POLL_FRAME in
+        // serial_bridge.py)
+        j->tx[1] = 0x7e;
+        j->tx_len = 2;
+        au.active_flags = 0;
+        a->polls++;
+    }
+    irq_disable();
+    au.active_dwarf = best + 1;
+    job_begin(j);
+    irq_enable();
+}
+
+// An autonomous exchange has finished and its reply has gone to the host
+static void
+auto_finish(uint16_t avail)
+{
+    struct auto_dwarf *a = &au.d[au.active_dwarf - 1];
+    uint32_t now = timer_read_time();
+    if (a->have_service) {
+        uint32_t gap = now - a->last_service;
+        if (gap > a->gap_max)
+            a->gap_max = gap;
+    }
+    a->last_service = now;
+    a->have_service = 1;
+    a->bytes += avail;
+    if (rs.tx_failed)
+        a->tx_fail++;
+    if (avail >= BRIDGE_RX_MAX)
+        a->full++;
+    a->rate_bytes += avail;
+    uint32_t elapsed = now - a->rate_start;
+    if (elapsed >= timer_from_us(AUTO_RATE_US)) {
+        a->rate = (uint32_t)((uint64_t)a->rate_bytes * CONFIG_CLOCK_FREQ
+                             / elapsed);
+        a->rate_start = now;
+        a->rate_bytes = 0;
+    }
+    // When to poll again - the host's rule (serial_bridge.py _service and
+    // _repoll_wait): a reply of AUTO_MORE or more means more is waiting,
+    // otherwise wait until the measured rate would fill AUTO_MORE, at most
+    // the interval the host set.
+    uint32_t wait = 0;
+    if (avail < AUTO_MORE) {
+        wait = a->interval;
+        if (a->rate) {
+            uint64_t fill = (uint64_t)AUTO_MORE * CONFIG_CLOCK_FREQ / a->rate;
+            if (fill < wait)
+                wait = fill;
+        }
+    }
+    a->next_poll = now + wait;
 }
 
 // Queue a job; returns 0 if the queue is full.  Called from command context.
@@ -417,6 +672,30 @@ send_done(struct job *j, uint16_t len)
     usb_bulk_in_task();
 }
 
+// Protocol 3: end of one autonomous exchange's reply (only sent when the
+// reply had data).  flags = what the host queued the block with (0 for a
+// poll), total = reply bytes so a lost chunk shows.
+static void
+send_end(uint8_t dwarf, uint8_t flags, uint16_t len)
+{
+    sendf("serial_bridge_end dwarf=%c flags=%c total=%c"
+          , dwarf, flags, (uint8_t)len);
+    usb_bulk_in_task();
+}
+
+// Answer a pending serial_bridge_exclusive_sync: the bus is idle now and
+// what runs next follows the new exclusive setting (task context, engine
+// idle)
+static void
+excl_sync_answer(void)
+{
+    if (!excl_sync_pending || rs.state != ST_IDLE)
+        return;
+    excl_sync_pending = 0;
+    sendf("serial_bridge_exclusive_synced dwarf=%c", au.exclusive);
+    usb_bulk_in_task();
+}
+
 void
 rs485_task(void)
 {
@@ -426,6 +705,11 @@ rs485_task(void)
     uint8_t state = rs.state;
     uint16_t avail = state == ST_DONE ? rs.rx_len : rs.last_rx_count;
     irq_enable();
+    if (state == ST_IDLE) {
+        excl_sync_answer();
+        auto_start();
+        return;
+    }
     if (state != ST_RX && state != ST_DONE)
         return;
     struct job *j = rs.active;
@@ -440,7 +724,14 @@ rs485_task(void)
     }
     if (state != ST_DONE)
         return;
-    send_done(j, avail);
+    int is_auto = j == &auto_job;
+    if (is_auto) {
+        if (avail)
+            send_end(au.active_dwarf, au.active_flags, avail);
+        auto_finish(avail);
+    } else {
+        send_done(j, avail);
+    }
     rs.st.jobs++;
     rs.st.rx_bytes += avail;
     if (rs.tx_failed)
@@ -450,12 +741,17 @@ rs485_task(void)
     if (avail >= rs.rx_max)
         rs.st.rx_full++;
     irq_disable();
-    rs.q_head = (rs.q_head + 1) % QUEUE_LEN;
-    rs.q_count--;
+    if (!is_auto) {
+        rs.q_head = (rs.q_head + 1) % QUEUE_LEN;
+        rs.q_count--;
+    }
+    au.active_dwarf = 0;
     rs.active = NULL;
     rs.state = ST_IDLE;
     job_start_next();
     irq_enable();
+    excl_sync_answer();     // only if no host job took the bus just now
+    auto_start();
 }
 DECL_TASK(rs485_task);
 
@@ -463,7 +759,12 @@ DECL_TASK(rs485_task);
  * Host commands
  ****************************************************************/
 
-DECL_CONSTANT("SERIAL_BRIDGE_PROTOCOL", 2);
+// 3 = protocol 2 (serial_bridge_append/write/read/done) plus autonomous
+// polling (serial_bridge_poll/send/exclusive/stats, serial_bridge_end)
+DECL_CONSTANT("SERIAL_BRIDGE_PROTOCOL", 3);
+// serial_bridge_exclusive understands EXCL_SENDS_ONLY (0x80|n); firmware
+// without this constant would read 0x80|n as "serve nobody"
+DECL_CONSTANT("SERIAL_BRIDGE_SENDS_ONLY", 1);
 DECL_CONSTANT("RS485_FRAME_PROTOCOL", 1);
 
 // Bridge: stage the first part of a Klipper block for a Dwarf (<= 48 B)
@@ -507,6 +808,119 @@ command_serial_bridge_write(uint32_t *args)
 }
 DECL_COMMAND(command_serial_bridge_write,
              "serial_bridge_write dwarf=%c data=%*s");
+
+// Protocol 3: queue staged + data as one block for the Dwarf's next turn.
+// Never answered: the Dwarf's reply comes back like any poll's.  A block
+// that does not fit is dropped and counted - the Dwarf link's own
+// retransmit recovers it, as for a block lost on the wire.
+void
+command_serial_bridge_send(uint32_t *args)
+{
+    uint8_t dwarf = args[0], flags = args[1], len = args[2];
+    uint8_t *data = command_decode_ptr(args[3]);
+    if (dwarf < 1 || dwarf > NUM_DWARFS)
+        return;
+    uint8_t i = dwarf - 1;
+    struct auto_dwarf *a = &au.d[i];
+    uint16_t total = rs.bridge_stage_len[i] + len;
+    if (total > AUTO_BLOCK_MAX || a->count >= AUTO_FIFO || !a->interval) {
+        a->drops++;
+        rs.bridge_stage_len[i] = 0;
+        return;
+    }
+    uint8_t slot = (a->head + a->count) % AUTO_FIFO;
+    memcpy(a->blk[slot], rs.bridge_stage[i], rs.bridge_stage_len[i]);
+    memcpy(a->blk[slot] + rs.bridge_stage_len[i], data, len);
+    a->len[slot] = total;
+    a->flags[slot] = flags;
+    a->queued_at[slot] = timer_read_time();
+    a->count++;
+    rs.bridge_stage_len[i] = 0;
+    sched_wake_task(&rs485_wake);
+}
+DECL_COMMAND(command_serial_bridge_send,
+             "serial_bridge_send dwarf=%c flags=%c data=%*s");
+
+// Protocol 3: poll a Dwarf at most interval_us apart (0 = off and its
+// queue dropped; dwarf 0 = every Dwarf off).  Repeat within AUTO_LEASE_US.
+void
+command_serial_bridge_poll(uint32_t *args)
+{
+    uint8_t dwarf = args[0];
+    uint32_t interval_us = args[1];
+    if (!dwarf) {
+        for (int i = 0; i < NUM_DWARFS; i++)
+            auto_dwarf_off(&au.d[i]);
+        au.exclusive = 0;
+        auto_disarm();
+        return;
+    }
+    if (dwarf > NUM_DWARFS)
+        return;
+    struct auto_dwarf *a = &au.d[dwarf - 1];
+    if (!interval_us) {
+        auto_dwarf_off(a);
+        return;
+    }
+    if (interval_us > 1000000)
+        interval_us = 1000000;      // stay inside the signed due compare
+    uint32_t now = timer_read_time();
+    if (!a->interval) {
+        a->next_poll = now;
+        a->have_service = 0;
+        a->rate = a->rate_bytes = 0;
+        a->rate_start = now;
+    }
+    a->interval = timer_from_us(interval_us);
+    a->lease_end = now + timer_from_us(AUTO_LEASE_US);
+    sched_wake_task(&rs485_wake);
+}
+DECL_COMMAND(command_serial_bridge_poll,
+             "serial_bridge_poll dwarf=%c interval_us=%u");
+
+// Protocol 3: 0 = serve every Dwarf, 1-5 = only that one, 0x80|n = only
+// the blocks queued for n, 255 = none
+void
+command_serial_bridge_exclusive(uint32_t *args)
+{
+    au.exclusive = args[0];
+    sched_wake_task(&rs485_wake);
+}
+DECL_COMMAND(command_serial_bridge_exclusive,
+             "serial_bridge_exclusive dwarf=%c");
+
+// Protocol 3: as serial_bridge_exclusive, answered with
+// serial_bridge_exclusive_synced once no exchange is on the bus - so the
+// host can start something timing-critical (a clock connect) knowing that
+// an exchange begun under the old setting has finished (measured 11/23:
+// one in flight made a Dwarf's first clock sample 4.4 ms late)
+void
+command_serial_bridge_exclusive_sync(uint32_t *args)
+{
+    au.exclusive = args[0];
+    excl_sync_pending = 1;
+    sched_wake_task(&rs485_wake);
+}
+DECL_COMMAND(command_serial_bridge_exclusive_sync,
+             "serial_bridge_exclusive_sync dwarf=%c");
+
+// Protocol 3: one Dwarf's counters; gap_max (us, longest time between two
+// finished exchanges) restarts at every read
+void
+command_serial_bridge_stats(uint32_t *args)
+{
+    uint8_t dwarf = args[0];
+    if (dwarf < 1 || dwarf > NUM_DWARFS)
+        return;
+    struct auto_dwarf *a = &au.d[dwarf - 1];
+    sendf("serial_bridge_stats_result dwarf=%c polls=%u sends=%u drops=%u"
+          " full=%u gap_max=%u bytes=%u tx_fail=%u q=%c", dwarf, a->polls
+          , a->sends, a->drops, a->full, a->gap_max / timer_from_us(1)
+          , a->bytes, a->tx_fail, a->count);
+    a->gap_max = 0;
+}
+DECL_COMMAND_FLAGS(command_serial_bridge_stats, HF_IN_SHUTDOWN,
+                   "serial_bridge_stats dwarf=%c");
 
 // Raw frames (bed MODBUS, Prusa bootloader): stage long frames in pieces
 void
@@ -597,5 +1011,13 @@ rs485_shutdown(void)
     rs.state = ST_IDLE;
     memset(rs.bridge_stage_len, 0, sizeof(rs.bridge_stage_len));
     rs.frame_stage_len = 0;
+    // autonomous polling stops with the MCU, like every host job above
+    sched_del_timer(&au.timer);
+    au.timer_armed = 0;
+    for (int i = 0; i < NUM_DWARFS; i++)
+        auto_dwarf_off(&au.d[i]);
+    au.exclusive = 0;
+    au.active_dwarf = 0;
+    excl_sync_pending = 0;
 }
 DECL_SHUTDOWN(rs485_shutdown);

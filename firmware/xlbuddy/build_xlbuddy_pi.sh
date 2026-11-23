@@ -136,10 +136,13 @@ if got != sys.argv[2]:
 print("  OK: firmware ID %s compiled in" % (got,))
 # every DECL_COMMAND / sendf of xlplus_rs485.c and xlplus_resets.c
 need_cmds = ["serial_bridge_write", "serial_bridge_append",
+             "serial_bridge_send", "serial_bridge_poll",
+             "serial_bridge_exclusive", "serial_bridge_stats",
              "rs485_frame_load", "rs485_frame_send", "rs485_stats",
              "xl_reset_lines", "xl_lcd_cmd", "xl_lcd_fill", "xl_lcd_icon",
              "xl_lcd_text", "xl_lcd_read"]
 need_resp = ["serial_bridge_read", "serial_bridge_done",
+             "serial_bridge_end", "serial_bridge_stats_result",
              "rs485_frame_read", "rs485_frame_done",
              "rs485_stats_a", "rs485_stats_b", "xl_reset_lines_result",
              "xl_lcd_read_result"]

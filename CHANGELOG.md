@@ -207,6 +207,35 @@ the Pause button turns into Skip during the wait: **Pause** in Mainsail skips
 it and the print goes on to the mesh; **Cancel** ends the print at once.
 `XL_ABSORB_HEAT` runs it by hand.
 
+**Cancelling a part no longer stops the printer.** Cancelling one object of a
+print (`EXCLUDE_OBJECT`, "cancel object" in Mainsail) could
+stop the printer a few layers later with "MCU 'dwarf_t0' shutdown: Timer too
+close". The XLBuddy only talked to a tool when the Pi asked it to, one
+exchange at a time, and every exchange waited its turn in Klipper's main loop
+on the Pi. Skipping a cancelled part can keep that loop busy for about 0.2 s;
+in that time no tool was served, the printing tool's send buffer filled up,
+and a heater command reached it after its time. Now, the way stock Prusa
+firmware runs its tools, the XLBuddy polls the tools by itself: the Pi only
+hands it what to send, and the tools' replies are passed on without waiting
+for Klipper's main loop. While a tool takes its first clock readings at
+start-up, the XLBuddy serves only that tool and starts once the bus is free,
+as before. In our tests - a two-part round print with one part cancelled at
+layer 4, three times, running on for 29 to 59 layers after the cancel - the
+printer did not stop, and the printing tool never waited longer than about
+0.05 s for the XLBuddy, also while Klipper was busy for 0.19 s.
+
+It needs the new XLBuddy firmware: after this update Mainsail asks you to
+finish it with the installer page, which builds the firmware and takes you
+through the flash. Until then the tools are served the old way. To keep the
+old way with the new firmware, add `autonomous: False` under
+`[serial_bridge]`.
+
+A `[gcode_arcs] resolution` far below Klipper's default (1.0) in your own
+`printer.cfg` makes Klipper work much harder on round parts: right after
+skipping a cancelled part it plans the next whole arc in one go - with 0.1 mm
+pieces about 0.2 s of work on a 125 mm wall. That no longer stops a print,
+but it is time the Pi spends on one core.
+
 **After this update** Mainsail asks you to finish it with the installer page
 (it adds the bed's `[heater_bed]` section, the new grid page, the longer
 loadcell zeroing in each tool's file, the new Load / Unload buttons and the

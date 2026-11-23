@@ -409,6 +409,25 @@ BRIDGE_APPEND_FMT = "serial_bridge_append dwarf=%c data=%*s"   # fw l.2240
 BRIDGE_WRITE_FMT = "serial_bridge_write dwarf=%c data=%*s"     # fw l.2569
 BRIDGE_READ_FMT = "serial_bridge_read dwarf=%c data=%*s"       # fw l.2197
 BRIDGE_DONE_FMT = "serial_bridge_done dwarf=%c status=%c total=%c"  # fw l.2205
+# Protocol 3 (firmware/xlbuddy/xlplus_rs485.c, KlipperXL-Plus 11/22): the
+# XLBuddy polls the Dwarfs itself, the way stock Prusa runs its puppy bus
+# (src/puppies/puppy_task.cpp:101-195).  The host queues blocks per Dwarf
+# and is sent every reply unasked; no exchange waits for klippy's reactor.
+BRIDGE_SEND_FMT = "serial_bridge_send dwarf=%c flags=%c data=%*s"
+BRIDGE_POLL_FMT = "serial_bridge_poll dwarf=%c interval_us=%u"
+BRIDGE_EXCL_FMT = "serial_bridge_exclusive dwarf=%c"
+BRIDGE_STATS_FMT = "serial_bridge_stats dwarf=%c"
+BRIDGE_EXCL_SYNC_FMT = "serial_bridge_exclusive_sync dwarf=%c"
+BRIDGE_EXCL_SYNCED_FMT = "serial_bridge_exclusive_synced dwarf=%c"
+SEND_RESEND = 0x01      # serial_bridge_send flags: the block is a retransmit
+EXCL_ALL = 0            # serial_bridge_exclusive: serve every Dwarf
+EXCL_NONE = 255         # ... serve none (the host holds the bus)
+EXCL_SENDS_ONLY = 0x80  # ... | n: only what the host queued for Dwarf n
+                        # (firmware constant SERIAL_BRIDGE_SENDS_ONLY)
+# The firmware stops polling a Dwarf 5 s after its last serial_bridge_poll
+# (AUTO_LEASE_US), so a klippy that is gone leaves no polling behind; the
+# host renews every second.
+AUTO_RENEW_S = 1.0
 BOOT_CMD_FMT = "dwarf_boot_single dwarf=%c"                    # fw l.1482
 BOOT_RESP_FMT = "dwarf_boot_single_response status=%c addr=%c" # fw l.1479
 # Dwarf side (dwarf-era-source/stm32f0_serial-rs485-addressing.patch
@@ -527,7 +546,25 @@ class BridgeEngine:
             logging.info("serial_bridge: TRSYNC_TIMEOUT %.3f -> %.3f s"
                          " (bridged MCUs)", mcu.TRSYNC_TIMEOUT, trsync)
             mcu.TRSYNC_TIMEOUT = trsync
+        # KlipperXL-Plus 11/22: with protocol 3 firmware the XLBuddy polls the
+        # Dwarfs itself (stock's way).  Protocol 2 put every bus exchange
+        # behind klippy's reactor: measured 11/22 22:01, a cancelled
+        # object's arcs (~0.2 s of host work) left all five Dwarfs unpolled
+        # 0.21-0.24 s, T0 overflowed and its heater update arrived 77 ms
+        # late -> "Timer too close".  False = protocol 2 on any firmware.
+        self.autonomous = config.getboolean('autonomous', True)
+        self.auto = False                # protocol 3 in use (_setup_commands)
+        self._send_cmd = self._poll_cmd = None
+        self._excl_cmd = self._stats_cmd = None
+        self._fw_exclusive = EXCL_ALL
+        self._booting = False
+        self._renew_timer = None
+        self._exclusive_ch = None
+        self._sends_only = False        # firmware has EXCL_SENDS_ONLY
+        self._excl_sync_cmd = None      # serial_bridge_exclusive_sync query
+        self._clock_connect_ch = None   # channel inside _guard_clock_connect
         self.channels = collections.OrderedDict()
+        self._by_index = {}
         self._rr_pos = 0
         # Serializes every host-originated use of the RS485 bus.  The
         # XLBuddy only arbitrates one way round: a bridge write waits up
@@ -554,8 +591,19 @@ class BridgeEngine:
         self.rx_chunks = self.rx_bytes = 0
         self.rx_orphans = self.rx_misrouted = self.rx_incomplete = 0
         self.done_timeouts = self.done_orphans = 0
+        self.auto_replies = 0
         printer.register_event_handler("klippy:disconnect",
                                        self._handle_disconnect)
+        # Replies are routed by name (serialhdl handlers are keyed by
+        # name), so they can be registered before the XLBuddy identifies.
+        # After a host-only restart (RESTART, SAVE_CONFIG) the XLBuddy keeps
+        # polling for the old session until its lease ends; without a
+        # handler each of those replies would be logged as unknown.
+        serial = self.mcu._serial
+        serial.register_response(self._handle_read, 'serial_bridge_read')
+        serial.register_response(self._handle_end, 'serial_bridge_end')
+        serial.register_response(self._handle_stats,
+                                 'serial_bridge_stats_result')
         gcode = printer.lookup_object('gcode')
         gcode.register_command("SERIAL_BRIDGE_STATUS",
                                self.cmd_SERIAL_BRIDGE_STATUS,
@@ -573,7 +621,33 @@ class BridgeEngine:
                 "serial_bridge: dwarf_index %d used twice"
                 % (channel.dwarf_index,))
         self.channels[channel.name] = channel
+        self._by_index[channel.dwarf_index] = channel
         self._guard_clock_connect(channel)
+    # The channel being brought up or clock-connected has the bus to itself.
+    # With protocol 3 the firmware does the serving, so it is told too.
+    @property
+    def _exclusive(self):
+        return self._exclusive_ch
+    @_exclusive.setter
+    def _exclusive(self, ch):
+        self._exclusive_ch = ch
+        self._fw_exclusive_update()
+    def _fw_exclusive_update(self):
+        if not self.auto:
+            return
+        if self._booting:
+            want = EXCL_NONE
+        elif self._exclusive_ch is not None:
+            want = self._exclusive_ch.dwarf_index
+            # A clock connect: no polls of the firmware's own either - one
+            # in flight held a clock query back 3.5 ms (measured 11/23)
+            if self._sends_only and self._clock_connect_ch is self._exclusive_ch:
+                want |= EXCL_SENDS_ONLY
+        else:
+            want = EXCL_ALL
+        if want != self._fw_exclusive:
+            self._excl_cmd.send([want])
+            self._fw_exclusive = want
     def _guard_clock_connect(self, ch):
         """Give a Dwarf the bus to itself while klippy takes its first
         clock samples.  clocksync.connect() (clocksync.py:33-52, called
@@ -595,18 +669,41 @@ class BridgeEngine:
         def guarded_connect(serial):
             took = self._exclusive is None
             if took:
+                self._clock_connect_ch = ch
                 self._exclusive = ch
+                self._fw_exclusive_sync()
             try:
                 with self.bus_mutex:
                     pass        # a transaction in flight finishes first
                 connect(serial)
             finally:
+                if self._clock_connect_ch is ch:
+                    self._clock_connect_ch = None
                 if took and self._exclusive is ch:
                     self._exclusive = None
                     self.kick()
+                else:
+                    self._fw_exclusive_update()
         cs.connect = guarded_connect
+    def _fw_exclusive_sync(self):
+        """Wait until the XLBuddy has no exchange on the bus that began
+        under the previous exclusive setting.  Protocol 2 got this from
+        bus_mutex (a transaction in flight finished before the clock
+        connect); protocol 3 exchanges run in the firmware, so it is asked
+        (serial_bridge_exclusive_sync).  Measured 11/23 without it: one in
+        flight made a Dwarf's first clock sample 4.4 ms late and its
+        estimate 55.27 MHz."""
+        if not self.auto or self._excl_sync_cmd is None:
+            return
+        try:
+            self._excl_sync_cmd.send([self._fw_exclusive])
+        except (serialhdl.error, self.printer.command_error) as e:
+            logging.warning("SerialBridge: exclusive sync not answered (%s);"
+                            " going on", e)
     def unregister_channel(self, channel):
         self.channels.pop(channel.name, None)
+        if self._by_index.get(channel.dwarf_index) is channel:
+            del self._by_index[channel.dwarf_index]
     def get_bus_mutex(self):
         return self.bus_mutex
     def kick(self):
@@ -672,14 +769,86 @@ class BridgeEngine:
             logging.warning("SerialBridge: XLBuddy firmware has no"
                             " dwarf_boot_single; Dwarfs must already be"
                             " running Klipper")
-        logging.info("SerialBridge: XLBuddy '%s' bridge protocol %d",
-                     self.mcu_name, self.protocol)
+        if self.protocol >= 3 and self.autonomous:
+            cmds = [self.mcu.try_lookup_command(f) for f in (
+                BRIDGE_SEND_FMT, BRIDGE_POLL_FMT, BRIDGE_EXCL_FMT,
+                BRIDGE_STATS_FMT)]
+            if None in cmds:
+                logging.warning("SerialBridge: protocol %d firmware without"
+                                " the autonomous polling commands; using"
+                                " protocol 2", self.protocol)
+            else:
+                (self._send_cmd, self._poll_cmd, self._excl_cmd,
+                 self._stats_cmd) = cmds
+                # A host-only restart leaves the last session's polling
+                # running until its lease ends: start from nothing.
+                self._poll_cmd.send([0, 0])
+                self._sends_only = bool(int(constants.get(
+                    'SERIAL_BRIDGE_SENDS_ONLY', 0)))
+                try:
+                    self._excl_sync_cmd = self.mcu.lookup_query_command(
+                        BRIDGE_EXCL_SYNC_FMT, BRIDGE_EXCL_SYNCED_FMT)
+                except serial.get_msgparser().error:
+                    self._excl_sync_cmd = None
+                self._fw_exclusive = EXCL_ALL
+                self.auto = True
+                self._fw_exclusive_update()
+                self._renew_timer = self.reactor.register_timer(
+                    self._renew_cb, self.reactor.monotonic() + AUTO_RENEW_S)
+        logging.info("SerialBridge: XLBuddy '%s' bridge protocol %d%s",
+                     self.mcu_name, self.protocol,
+                     " - the XLBuddy polls the Dwarfs (autonomous)"
+                     if self.auto else "")
         return True
     # Response path (runs in serialhdl's background thread,
     # serialhdl.py:41-66)
     def _handle_read(self, params):
+        if self.auto:
+            # Protocol 3: collect until serial_bridge_end closes the reply
+            ch = self._by_index.get(params['dwarf'])
+            if ch is None:
+                self.rx_orphans += 1
+                return
+            ch.rx_accum += params['data']
+            return
+        if not self._commands_ready:
+            return      # polling left over from before a host-only restart
         with self._rx_lock:
             self._rx_pending.append((params['dwarf'], params['data']))
+    def _handle_end(self, params):
+        """Protocol 3: one Dwarf reply is complete.  Runs in serialhdl's
+        background thread and hands the reply straight to the Dwarf's
+        serialqueue through its PTY - klippy's reactor is not involved,
+        so a busy reactor no longer delays what the Dwarfs send."""
+        if not self.auto:
+            return
+        ch = self._by_index.get(params['dwarf'])
+        if ch is None:
+            self.rx_orphans += 1
+            return
+        data = bytes(ch.rx_accum)
+        del ch.rx_accum[:]
+        self.auto_replies += 1
+        ch.auto_replies += 1
+        self.rx_bytes += len(data)
+        if params['total'] != len(data):
+            # a chunk lost between the XLBuddy and us (its USB transmit
+            # buffer drops what does not fit); the Dwarf link's own CRC
+            # and retransmit cover it, as in _exchange_v2
+            self.rx_incomplete += 1
+            ch.rx_incomplete += 1
+        if (params['flags'] & SEND_RESEND and self.dedup_acks
+                and self._is_redundant_ack(ch, data)):
+            # the redundant-ack rule of _service, for the same reason: the
+            # flag is the is_resend the block was queued with
+            ch.dup_acks_dropped += 1
+            return
+        if data and ch.published:
+            ch.deliver(data)
+    def _handle_stats(self, params):
+        ch = self._by_index.get(params['dwarf'])
+        if ch is not None:
+            ch.fw_stats = params
     def _handle_done(self, params):
         with self._rx_lock:
             inflight = self._inflight
@@ -716,7 +885,62 @@ class BridgeEngine:
         for ch in self.channels.values():
             ch.streaming = mcu_name is not None and ch.mcu_name == mcu_name
         logging.info("serial_bridge: streaming %s", mcu_name or "none")
+        if self.auto:
+            for ch in self.channels.values():
+                if ch.fw_polling:
+                    self._auto_poll(ch)
         self.kick()
+    # Protocol 3 - the XLBuddy polls; the host queues blocks and keeps the
+    # polling switched on for every channel whose session is live
+    def _auto_poll(self, ch):
+        """Polling on, at the interval protocol 2 used as its cap
+        (_repoll_wait), for a channel that is booted and whose session has
+        written to its PTY - protocol 2's rule in _pick_channel - and off
+        otherwise.  Also renews the firmware's lease."""
+        on = ch.active and ch.booted
+        interval = self.stream_poll_interval if ch.streaming \
+            else self.poll_interval
+        self._poll_cmd.send([ch.dwarf_index,
+                             int(interval * 1000000.) if on else 0])
+        ch.fw_polling = on
+    def auto_send(self, ch, frames):
+        """Queue Klipper blocks on the XLBuddy for this Dwarf's next turn.
+        Never waits: the reply comes back through _handle_end."""
+        if not ch.fw_polling:
+            self._auto_poll(ch)     # the firmware refuses blocks while off
+        for frame in frames:
+            block = frame[1:] if frame[0] == MESSAGE_SYNC else frame
+            if len(block) == len(frame) and block.startswith(SESSION_START):
+                # New serialqueue session (as in _service)
+                ch.sent_history.clear()
+                ch.last_delivered_ack_seq = None
+                ch.sessions += 1
+            is_resend = len(block) < len(frame) or block in ch.sent_history
+            ch.sent_history.append(block)
+            appends, final = bridge_chunks(frame)
+            for chunk in appends:
+                self._append_cmd.send([ch.dwarf_index, chunk])
+            self._send_cmd.send([ch.dwarf_index,
+                                 SEND_RESEND if is_resend else 0, final])
+            self.tx_transactions += 1
+            ch.transactions += 1
+    def channel_quiet(self, ch):
+        """Nobody reads the channel's PTY any more (deliver): stop polling
+        its Dwarf until the session writes again.  May be called from
+        serialhdl's background thread."""
+        if self.auto:
+            self.reactor.register_async_callback(
+                lambda e, ch=ch: self._auto_poll(ch)
+                if ch.fw_polling and not ch.active else None)
+    def _renew_cb(self, eventtime):
+        if self._dead is not None or not self.auto:
+            return self.reactor.NEVER
+        for ch in self.channels.values():
+            if ch.fw_polling or (ch.active and ch.booted):
+                self._auto_poll(ch)
+            if ch.booted:
+                self._stats_cmd.send([ch.dwarf_index])
+        return eventtime + AUTO_RENEW_S
     def _repoll_wait(self, ch):
         """Wait before re-polling a channel whose reply was under
         poll_margin of the buffer: until its measured byte rate would fill
@@ -972,6 +1196,8 @@ class BridgeEngine:
         if not self._setup_commands():
             # bytes on a PTY before the XLBuddy identified
             return eventtime + READY_POLL_S
+        if self.auto:
+            return self.reactor.NEVER   # protocol 3: the XLBuddy polls
         while True:
             ch = self._pick_channel(eventtime)
             if ch is None:
@@ -1191,6 +1417,29 @@ class BridgeEngine:
             return False
         logging.info("SerialBridge [%s]: booting Dwarf %d", ch.name,
                      ch.dwarf_index)
+        # Protocol 3: no Dwarf is polled while the bootloader frames run,
+        # as protocol 2 never was (bus_mutex below)
+        self._booting = True
+        self._fw_exclusive_update()
+        try:
+            params = self._boot_locked(ch, puppy, host_boot)
+        finally:
+            self._booting = False
+            self._fw_exclusive_update()
+        status = params['status']
+        if status == 0:
+            ch.booted = True
+            ch.boots += 1
+            # Let the application start and configure its uart
+            self.reactor.pause(self.reactor.monotonic() + self.boot_settle)
+            return True
+        ch.boot_failures += 1
+        ch.boot_retry_time = eventtime + BOOT_RETRY_S
+        logging.warning("SerialBridge [%s]: Dwarf %d boot failed status=%d"
+                        " (addr=0x%02x)", ch.name, ch.dwarf_index, status,
+                        params.get('addr', 0))
+        return False
+    def _boot_locked(self, ch, puppy, host_boot):
         with self.bus_mutex:
             # Host-driven Prusa bootloader sequence (puppy_bootloader):
             # same frames and waits as its _auto_boot_dwarfs, every other
@@ -1210,28 +1459,25 @@ class BridgeEngine:
                 if other is not ch and other.booted:
                     keep |= 1 << other.dwarf_index
             ok = host_boot(ch.dwarf_index, keep)
-            params = {'status': 0 if ok else 1, 'addr': 0x0A + ch.dwarf_index}
-        status = params['status']
-        if status == 0:
-            ch.booted = True
-            ch.boots += 1
-            # Let the application start and configure its uart
-            self.reactor.pause(self.reactor.monotonic() + self.boot_settle)
-            return True
-        ch.boot_failures += 1
-        ch.boot_retry_time = eventtime + BOOT_RETRY_S
-        logging.warning("SerialBridge [%s]: Dwarf %d boot failed status=%d"
-                        " (addr=0x%02x)", ch.name, ch.dwarf_index, status,
-                        params.get('addr', 0))
-        return False
+            return {'status': 0 if ok else 1, 'addr': 0x0A + ch.dwarf_index}
     # Lifecycle
     def _handle_disconnect(self):
         self._dead = "disconnected"
         self.reactor.unregister_timer(self._timer)
         self.reactor.unregister_timer(self._ready_timer)
+        if self._renew_timer is not None:
+            self.reactor.unregister_timer(self._renew_timer)
+            self._renew_timer = None
+        # the firmware's lease ends the polling within 5 s anyway
+        if self.auto:
+            try:
+                self._poll_cmd.send([0, 0])
+            except Exception:
+                pass
     # Reporting
     def get_status(self, eventtime=None):
         return {'protocol': self.protocol,
+                'autonomous': self.auto,
                 'transactions': self.tx_transactions,
                 'polls': self.tx_polls,
                 'retries': self.tx_retries,
@@ -1239,14 +1485,15 @@ class BridgeEngine:
                 'channels': {ch.name: ch.get_status()
                              for ch in self.channels.values()}}
     def stats(self, eventtime):
-        parts = ["serial_bridge: protocol=%d tx_transactions=%d tx_polls=%d"
-                 " tx_retries=%d rx_chunks=%d rx_bytes=%d rx_orphans=%d"
-                 " rx_misrouted=%d rx_incomplete=%d done_timeouts=%d"
-                 " done_orphans=%d" % (
-                     self.protocol, self.tx_transactions, self.tx_polls,
-                     self.tx_retries, self.rx_chunks, self.rx_bytes,
-                     self.rx_orphans, self.rx_misrouted, self.rx_incomplete,
-                     self.done_timeouts, self.done_orphans)]
+        parts = ["serial_bridge: protocol=%d auto=%d tx_transactions=%d"
+                 " tx_polls=%d tx_retries=%d rx_chunks=%d rx_bytes=%d"
+                 " rx_orphans=%d rx_misrouted=%d rx_incomplete=%d"
+                 " done_timeouts=%d done_orphans=%d auto_replies=%d" % (
+                     self.protocol, self.auto, self.tx_transactions,
+                     self.tx_polls, self.tx_retries, self.rx_chunks,
+                     self.rx_bytes, self.rx_orphans, self.rx_misrouted,
+                     self.rx_incomplete, self.done_timeouts,
+                     self.done_orphans, self.auto_replies)]
         # Channels have no stats() of their own: statistics.py:60-61
         # polls every printer object that has one, and the channel
         # lines belong with the engine's.
@@ -1323,6 +1570,13 @@ class BridgeChannel:
         self.gaps_100 = self.gaps_250 = 0
         self.reply_max = 0
         self.replies_full = 0
+        # Protocol 3 (BridgeEngine.auto): firmware polling switched on for
+        # this Dwarf, the reply being collected (serialhdl's thread only),
+        # the XLBuddy's own counters (serial_bridge_stats_result)
+        self.fw_polling = False
+        self.rx_accum = bytearray()
+        self.auto_replies = 0
+        self.fw_stats = None
         # nothing may reach this channel before publish() (after its boot)
         remove_stale_link(self.serial_path)
         self.mfd, self.sfd = create_bridge_pty()
@@ -1394,9 +1648,13 @@ class BridgeChannel:
         self.active = True
         frames = self.splitter.feed(data, eventtime)
         if frames:
-            self.txq.extend(frames)
-            self.engine.kick()
-    # Response delivery (reactor thread, from the engine)
+            if self.engine.auto:
+                self.engine.auto_send(self, frames)
+            else:
+                self.txq.extend(frames)
+                self.engine.kick()
+    # Response delivery (protocol 2: reactor thread, from the engine;
+    # protocol 3: serialhdl's background thread, BridgeEngine._handle_end)
     def deliver(self, data):
         self.rx_bytes += len(data)
         remaining = data
@@ -1410,6 +1668,7 @@ class BridgeChannel:
                     self.rx_dropped += len(remaining)
                     self.active = False
                     self.last_delivered_ack_seq = None
+                    self.engine.channel_quiet(self)
                     return
                 raise
             remaining = remaining[n:]
@@ -1463,9 +1722,21 @@ class BridgeChannel:
                 'rx_incomplete': self.rx_incomplete,
                 'done_timeouts': self.done_timeouts,
                 'queued': len(self.txq), 'rx_bytes': self.rx_bytes,
-                'rx_dropped': self.rx_dropped, 'tx_stats': self.splitter.get_stats()}
+                'rx_dropped': self.rx_dropped, 'tx_stats': self.splitter.get_stats(),
+                'fw_polling': self.fw_polling, 'auto_replies': self.auto_replies,
+                'fw': dict(self.fw_stats) if self.fw_stats else None}
     def stats_line(self, eventtime):
         not_sent = ','.join('%s:%d' % kv for kv in sorted(self.not_sent.items()))
+        fw = self.fw_stats
+        if self.engine.auto and fw is not None:
+            # Protocol 3: the XLBuddy measures the service gap itself (the
+            # time between two finished exchanges with this Dwarf, longest
+            # since its previous report) - the same quantity as gap_max
+            gap = fw['gap_max'] / 1000000.
+            if gap > self.gap_max:
+                self.gap_max = gap
+            if fw['full'] > self.replies_full:
+                self.replies_full = fw['full']
         line = ("serial_bridge %s: dwarf=%d state=%s locked=%d booted=%d"
                 " published=%d active=%d sessions=%d queued=%d"
                 " transactions=%d polls=%d retries=%d empty_replies=%d"
@@ -1484,6 +1755,14 @@ class BridgeChannel:
                     self.frames_dropped, self.gap_max, self.gaps_100,
                     self.gaps_250, self.reply_max, self.replies_full,
                     self.splitter.get_stats()))
+        if self.engine.auto:
+            line += " fw_polling=%d auto_replies=%d" % (self.fw_polling,
+                                                        self.auto_replies)
+            if fw is not None:
+                line += (" fw_polls=%d fw_sends=%d fw_drops=%d fw_full=%d"
+                         " fw_tx_fail=%d fw_q=%d fw_bytes=%d" % (
+                             fw['polls'], fw['sends'], fw['drops'],
+                             fw['full'], fw['tx_fail'], fw['q'], fw['bytes']))
         # per stats line (the totals keep running)
         self.gap_max = 0.
         self.reply_max = 0
