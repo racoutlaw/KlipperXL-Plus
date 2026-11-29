@@ -6,8 +6,9 @@
 
 > ⚠️ **For the original Prusa XL only - not for the Prusa XL+.** The "Plus"
 > means Klipper on the tools too; it has nothing to do with Prusa's XL+
-> upgrade. On an XL+ (it has an XL-CAN board under the bed) the installer and
-> Klipper stop with a message before any tool is flashed or started.
+> upgrade. On an XL+ (it has an XL-CAN board under the bed) the installer
+> refuses to run and flashes nothing - not the mainboard and not the tools -
+> and Klipper stops with a message if it is started on one.
 
 **Klipper on every tool of the Prusa XL.** The XLBuddy board runs Klipper as
 the bridge to the tools, **every tool (1-5) runs Klipper itself**, and the
