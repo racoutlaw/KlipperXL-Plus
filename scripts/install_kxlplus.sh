@@ -71,7 +71,7 @@ mark() { if [ "$WEB" = "1" ]; then echo "@@$*"; fi; }
 MODULES="serial_bridge.py xl_puppies.py xl_leds.py xl_side_sensors.py
 xl_tool_fsensor.py xl_dock_sensors.py xl_load_cell.py xl_load_cell_probe.py
 xl_toolchanger.py xl_filament.py xl_wizards.py xl_pa_tuner.py xl_z_memory.py
-xl_status_led.py xl_tool_buttons.py xl_tool_offsets.py xl_fw_check.py"
+xl_status_led.py xl_tool_buttons.py xl_tool_offsets.py xl_fw_check.py xl_display.py"
 
 echo "=========================================="
 echo " KlipperXL-Plus installer - Prusa XL, 1-5 tools"
