@@ -16,6 +16,7 @@
 #   src/stm32/xlplus_lcd.c     the XL's own screen (ILI9488 on SPI6)
 #   src/stm32/xlplus_lcd_assets.c  Prusa's icons + font for it, generated
 #                              from xl_lcd_assets.bin by gen_xl_lcd_assets.py
+#   src/stm32/xlplus_corexy.c  stock's corner bumps (precise homing)
 #   CONFIG_INITIAL_PINS="PE14" (xlbuddy.config)
 # The .c files are copied in (or generated) for the build and removed again
 # by the trap.
@@ -44,9 +45,9 @@ KLIPPER_DIR="${KLIPPER_DIR:-$HOME/klipper}"
 BUILD=${1:-$HOME/kxlplus-build/xlbuddy}
 PACK_FW="$HERE/../../scripts/pack_fw.py"
 PYTHON="${PYTHON:-$HOME/klippy-env/bin/python}"
-SOURCES="xlplus_rs485.c xlplus_resets.c xlplus_lcd.c"
+SOURCES="xlplus_rs485.c xlplus_resets.c xlplus_lcd.c xlplus_corexy.c"
 ASSETS="xl_lcd_assets.bin gen_xl_lcd_assets.py"
-MAKE_LINE='src-$(CONFIG_MACH_STM32F4) += stm32/xlplus_rs485.c stm32/xlplus_resets.c stm32/xlplus_lcd.c stm32/xlplus_lcd_assets.c'
+MAKE_LINE='src-$(CONFIG_MACH_STM32F4) += stm32/xlplus_rs485.c stm32/xlplus_resets.c stm32/xlplus_lcd.c stm32/xlplus_lcd_assets.c stm32/xlplus_corexy.c'
 ID_SRC=src/stm32/kxlplus_fw_id.c
 ASSETS_SRC=src/stm32/xlplus_lcd_assets.c
 
@@ -140,12 +141,13 @@ need_cmds = ["serial_bridge_write", "serial_bridge_append",
              "serial_bridge_exclusive", "serial_bridge_stats",
              "rs485_frame_load", "rs485_frame_send", "rs485_stats",
              "xl_reset_lines", "xl_lcd_cmd", "xl_lcd_fill", "xl_lcd_icon",
-             "xl_lcd_text", "xl_lcd_read"]
+             "xl_lcd_text", "xl_lcd_read", "xl_corexy_config",
+             "xl_corexy_reg", "xl_corexy_start", "xl_corexy_stop"]
 need_resp = ["serial_bridge_read", "serial_bridge_done",
              "serial_bridge_end", "serial_bridge_stats_result",
              "rs485_frame_read", "rs485_frame_done",
              "rs485_stats_a", "rs485_stats_b", "xl_reset_lines_result",
-             "xl_lcd_read_result"]
+             "xl_lcd_read_result", "xl_corexy_bump", "xl_corexy_done"]
 if not d.get("config", {}).get("XL_LCD_ICONS"):
     print("  !! XL_LCD_ICONS (the screen's icons) missing from the firmware")
     print("     do NOT flash this binary")

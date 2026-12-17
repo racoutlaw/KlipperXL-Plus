@@ -109,6 +109,10 @@ def build_frame(addr, cmd, data=()):
 # Raw frames over the XLBuddy (bed MODBUS + bootloader)
 ######################################################################
 
+# M2 bus timing counters: one message each, asked one per second
+TIMING_PARTS = ('rs485_timing_a', 'rs485_timing_b', 'rs485_timing_c',
+                'rs485_timing_d')
+
 class RawBus:
     def __init__(self, printer, mcu):
         self.printer = printer
@@ -137,6 +141,11 @@ class RawBus:
         self._stats_cmd = self.mcu.lookup_command("rs485_stats")
         serial.register_response(self._handle_stats, 'rs485_stats_a')
         serial.register_response(self._handle_stats, 'rs485_stats_b')
+        # M2 bus timing counters (xlplus_rs485.c rs485_timing) - only in
+        # firmware that has them; older firmware is simply not asked
+        self._timing_cmd = self.mcu.try_lookup_command("rs485_timing part=%c")
+        for part in TIMING_PARTS:
+            serial.register_response(self._handle_stats, part)
         self._ready = True
     # Engine diagnostics (xlplus_rs485.c rs485_stats)
     stats = {}
@@ -147,12 +156,19 @@ class RawBus:
     def request_stats(self):
         self._setup()
         self._stats_cmd.send([])
+    def has_timing(self):
+        self._setup()
+        return self._timing_cmd is not None
+    def request_timing(self, part):
+        self._setup()
+        if self._timing_cmd is not None:
+            self._timing_cmd.send([part])
     def stats_text(self):
         with self._lock:
-            a = self.stats.get('rs485_stats_a', {})
-            b = self.stats.get('rs485_stats_b', {})
-        return " ".join("%s=%s" % kv for kv in list(a.items())
-                        + list(b.items()))
+            parts = [self.stats.get(n, {})
+                     for n in ('rs485_stats_a', 'rs485_stats_b')
+                     + TIMING_PARTS]
+        return " ".join("%s=%s" % kv for d in parts for kv in d.items())
     # Background thread (serialhdl)
     def _handle_read(self, params):
         with self._lock:
@@ -289,6 +305,8 @@ class XLPuppies:
         self._poll_count = 0
         self._poll_timer = self.reactor.register_timer(self._poll_bed)
         self._stats_timer = self.reactor.register_timer(self._log_stats)
+        self._timing_timer = self.reactor.register_timer(self._timing_step)
+        self._timing_part = 0
         # Sensors exist from config time so Mainsail always lists them
         pheaters = self.printer.load_object(config, 'heaters')
         self.sensors = [BedSensor(self, i) for i in range(NUM_BEDLETS)]
@@ -542,7 +560,25 @@ class XLPuppies:
             self.bus.request_stats()
         except Exception as e:
             logging.info("xl_puppies: rs485_stats request failed: %s", e)
+        # M2 timing parts at +1..+4 s: each is read once per 5 s line, so
+        # its maxima cover one 5 s window (one extra message at a time)
+        try:
+            if self.bus.has_timing():
+                self._timing_part = 0
+                self.reactor.update_timer(self._timing_timer, eventtime + 1.)
+        except Exception as e:
+            logging.info("xl_puppies: rs485_timing setup failed: %s", e)
         return eventtime + 5.
+    def _timing_step(self, eventtime):
+        try:
+            self.bus.request_timing(self._timing_part)
+        except Exception as e:
+            logging.info("xl_puppies: rs485_timing request failed: %s", e)
+            return self.reactor.NEVER
+        self._timing_part += 1
+        if self._timing_part >= len(TIMING_PARTS):
+            return self.reactor.NEVER
+        return eventtime + 1.
     cmd_RS485_STATS_help = "Show the XLBuddy RS485 engine counters"
     def cmd_RS485_STATS(self, gcmd):
         self.bus.request_stats()

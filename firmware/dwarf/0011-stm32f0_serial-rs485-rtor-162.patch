@@ -1,0 +1,51 @@
+C3 (owner 2026-11-30): Dwarf RS485 receiver timeout 500 -> 162 bit-times
+
+The 500 bit-time RTOR (2.17 ms) of patch 0002 was sized for the old XLBuddy
+master that sent by polled TX with SysTick gaps.  The XLBuddy now sends by
+DMA; measured inner reply gaps <= 402 us (rs485_timing, 11/30).  162 bits
+(703 us) = that + 300 us.  Exported as constant RS485_RTOR_BITS so the host
+can check the XLBuddy frame gap against it.
+
+--- a/src/stm32/stm32f0_serial.c
++++ b/src/stm32/stm32f0_serial.c
+@@ -160,6 +160,15 @@
+   // IDLEIE is on as well, but it is only honoured for a frame whose
+   // length cannot be counted (see "TX gating" below).
+   #define RS485_GATED 1
++  // C3 (owner 2026-11-30): RTOR 500 -> 162 bit-times (703 us).  500 was
++  // for the old XLBuddy master's SysTick gaps in polled TX (patch 0002);
++  // the XLBuddy now transmits by DMA.  Measured 11/30 with the XLBuddy's
++  // rs485_timing counters, ~1750 reads (2 prints, 7 starts, idle): the
++  // longest silence inside any reply was 402 us (100 us tick), and a
++  // Dwarf gives up its window after TX_GRACE_US 300 us anyway.  162 bits
++  // = 402 + 300 us margin.  The XLBuddy frame gap must stay above this
++  // (RS485_RTOR_BITS is exported below so the host can check that).
++  #define RS485_RTOR_BITS 162
+   #define CR1_FLAGS (USART_CR1_UE | USART_CR1_RE | USART_CR1_TE   \
+                      | USART_CR1_RXNEIE                            \
+                      | USART_CR1_RTOIE                             \
+@@ -244,6 +253,10 @@
+  ****************************************************************/
+ 
+ #if RS485_GATED
++// Receiver timeout in bit-times (C3), exported so the host can compare it
++// with the XLBuddy frame gap, which must be longer
++DECL_CONSTANT("RS485_RTOR_BITS", RS485_RTOR_BITS);
++
+ static volatile uint8_t expect_address; // 1 when next RX byte is address
+ static volatile uint8_t my_address;     // 0 = accept all, else match required
+ static volatile uint8_t muted;          // 1 = wrong address, drop until RTOR
+@@ -580,10 +593,9 @@
+     USARTx->CR3 |= USART_CR3_DEM;           // Enable Driver Enable Mode
+ 
+     // Configure Receiver Timeout for frame boundary detection.
+-    // RTOR = 500 bit-times = ~2.17ms at 230400 baud.
+-    // This is 10x longer than worst-case SysTick gaps (~200us)
+-    // but 2-25x shorter than inter-frame gaps (5-50ms).
+-    USARTx->RTOR = 500;
++    // RTOR = RS485_RTOR_BITS bit-times (C3: 162 = 703 us at 230400 baud,
++    // was 500 = 2.17 ms; see the define).
++    USARTx->RTOR = RS485_RTOR_BITS;
+     USARTx->CR2 |= USART_CR2_RTOEN;         // Enable receiver timeout
+ 
+ #if CONFIG_STM32G0_PRUSA_APP_ARGS

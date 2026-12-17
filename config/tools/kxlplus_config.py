@@ -11,6 +11,10 @@
       values Klipper requires or a user may recalibrate (heater PID, loadcell
       counts_per_gram).  REFUSES to overwrite an existing file.
 
+  kxlplus_config.py wiper --installed yes|no --out ~/printer_data/config/kxlplus
+      write kxlplus/xl_wiper.cfg (installer-owned): the Prusa XL+ nozzle wiper
+      macro (xl_nozzle_wiper.cfg) when it is fitted, a note when it is not.
+
   kxlplus_config.py klipperscreen --conf ~/printer_data/config/KlipperScreen.conf
       KlipperScreen's Cooldown only zeroes Klipper heaters and the modular bed
       is not one: ADD a [preheat cooldown] that runs M140 S0 (KlipperScreen
@@ -81,6 +85,27 @@ def cmd_tools(args):
         if not (os.path.exists(dst) and os.path.samefile(src, dst)):
             shutil.copyfile(src, dst)
             print("wrote %s" % dst)
+
+
+WIPER_NOTE = """\
+# KlipperXL-Plus - no Prusa XL+ nozzle wiper fitted (the installer's answer).
+# Fit one later?  Run the KlipperXL-Plus installer again and answer yes: it
+# puts the wiper macro here (xl_nozzle_wiper.cfg) and every print uses it.
+"""
+
+
+def cmd_wiper(args):
+    # owner 2026-12-13: the stock XL+ wiper is in the release, and the
+    # installer asks whether it is fitted
+    os.makedirs(args.out, exist_ok=True)
+    dst = os.path.join(args.out, "xl_wiper.cfg")
+    if args.installed == "yes":
+        shutil.copyfile(os.path.join(RELEASE, "xl_nozzle_wiper.cfg"), dst)
+        print("wrote %s (Prusa XL+ nozzle wiper fitted)" % dst)
+    else:
+        with open(dst, "w") as f:
+            f.write(WIPER_NOTE)
+        print("wrote %s (no nozzle wiper)" % dst)
 
 
 def printer_cfg_text(tools, mcu_serial, frontend):
@@ -179,10 +204,14 @@ def main():
     p.add_argument("--mcu-serial", required=True)
     p.add_argument("--frontend", default="mainsail", choices=("mainsail", "fluidd"))
     p.add_argument("--out", required=True)
+    w = sub.add_parser("wiper")
+    w.add_argument("--installed", required=True, choices=("yes", "no"))
+    w.add_argument("--out", required=True)
     k = sub.add_parser("klipperscreen")
     k.add_argument("--conf", required=True)
     args = ap.parse_args()
     {"tools": cmd_tools, "printer-cfg": cmd_printer_cfg,
+     "wiper": cmd_wiper,
      "klipperscreen": cmd_klipperscreen}[args.cmd](args)
 
 

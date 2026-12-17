@@ -236,12 +236,79 @@ skipping a cancelled part it plans the next whole arc in one go - with 0.1 mm
 pieces about 0.2 s of work on a 125 mm wall. That no longer stops a print,
 but it is time the Pi spends on one core.
 
-**After this update** Mainsail asks you to finish it with the installer page
-(it adds the bed's `[heater_bed]` section, the new grid page, the longer
-loadcell zeroing in each tool's file, the new Load / Unload buttons and the
-first-tool homing in `START_PRINT`): power menu
-(top right) → **Service Control** → **KlipperXL-Plus-installer** → start, then
-open `http://<your Pi>:8099`.
+**Precise homing with stock's corner bumps.** Homing X and Y by running into
+the frame can land a motor step or more off from one time to the next. As on
+stock Prusa firmware, the head now taps both frames several times after a home,
+counts the motor steps and corrects X and Y to the same spot every time. In our
+test 35 plain homes were up to 0.65 mm apart in Y; the same homes corrected
+landed on the same motor step, every one. A home takes about 8 seconds longer.
+
+The first home after the update learns the corner of your printer (about two
+minutes of small taps) and saves it. Like stock it learns it again by itself
+when three tries do not agree, or when 6 of the last 10 homes were uncertain.
+Stock's `G28` options work too: `G28 C` learns the corner again, `G28 D` does
+not learn in this home, `G28 I` homes without the bumps. Stock asks Calibrate /
+Skip / Always / Never before it learns again; Klipper cannot wait for an
+answer in the middle of a home, so it goes ahead, as stock does when nobody
+answers - `XL_HOME_AUTO_CALIBRATE MODE=NEVER` (or `ALWAYS`, `ASK`) sets your
+choice. If the bumps fail, the home stops with a message that says what to do.
+`XL_HOME_PRECISE ENABLE=0` turns them off until Klipper restarts.
+
+**Measure your docks.** The zero of X and Y now comes from the frames, where
+stock has it - on our printer 0.6 mm in X and 1.5 mm in Y from where the old
+home put it. The dock positions used until now, also ones you calibrated, can
+be that far off, and a tool may not be picked up. **Run CALIBRATION_WIZARDS →
+Dock positions for every tool before the first tool pick**, as stock has it in
+its own setup. The installer, its page and the wizard menu say so too.
+
+**Homing backs off first, as stock.** Before X and before Y the head moves
+3 mm away from the frame, so a home that starts right next to it no longer
+bumps it hard.
+
+**"No trigger on stepper_x after full movement" at a home.** It came up when
+the head stood at the front edge with no tool on it. The tool lock alignment
+now backs off the front edge first (10 mm), as stock.
+
+**Cancelling a part in a multi-tool print.** Klipper keeps one filament total
+for all tools while it skips a cancelled part. When another tool came next it
+could push or pull a large amount of filament in one move. Each tool now
+keeps its own total (`xl_exclude.py`). Tested on a three-tool print with one
+part cancelled.
+
+**Prusa's XL+ nozzle wiper on an XL.** If you fitted the wiper (the silicone
+pad with the metal joint, left of the bed), the installer asks about it and
+every print start uses it with stock's steps: touch the joint with the
+loadcell, wipe in a zigzag 0.3 mm below it, cool down 20 C on the joint, then
+home Z with the clean nozzle. Without one, answer no and nothing changes.
+Your own `_KXL_NOZZLE_CLEAN` macro in `printer.cfg` is left alone.
+
+**Less traffic between the XLBuddy and the tools.** The pauses between their
+messages are shorter now; in our test print the line was about a quarter less
+busy, which leaves more room when a lot happens at once. The XLBuddy and the
+tools have to run the new firmware together - if one of them does not, a
+warning in Mainsail names it. Do not print until it is gone.
+
+**A new install did not start (fixed 2026-12-16).** Since the XL screen update
+the installer left out the screen's file, and Klipper stopped with "Section
+'xl_display' is not a valid config section". Update and run the installer
+again.
+
+**The DOCK_CAL button is gone.** It started the typed version of the dock
+calibration, next to the one with dialogs in CALIBRATION_WIZARDS. In the
+console `DOCK_CALIBRATE` still runs it.
+
+**After this update** Mainsail asks you to finish it with the installer page:
+power menu (top right) → **Service Control** → **KlipperXL-Plus-installer** →
+start, then open `http://<your Pi>:8099`. This time it
+
+1. builds new firmware and takes you through the XLBuddy flash (USB stick),
+2. flashes the tools when you run it again,
+3. asks about the nozzle wiper and updates the configs.
+
+Then, **before anything picks a tool** (a full `G28` and every print do):
+
+4. `G28 X Y` in the console - it learns the corner,
+5. CALIBRATION_WIZARDS → **Dock positions**, every tool, and Save.
 
 ## v1.0.0 - 2026-10-13
 

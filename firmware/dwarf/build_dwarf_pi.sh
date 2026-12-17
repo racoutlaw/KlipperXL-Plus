@@ -47,7 +47,8 @@ PATCHES="0002-stm32f0_serial-rs485-addressing.patch
 0007-serial_irq-transmit-buf-192.patch
 0008-serial_irq-transmit-buf-512.patch
 0009-stm32g0-prusa-app-args-boot-address.patch
-0010-stm32g0-dwarf-self-address-at-boot.patch"
+0010-stm32g0-dwarf-self-address-at-boot.patch
+0011-stm32f0_serial-rs485-rtor-162.patch"
 
 cd "$KLIPPER_DIR" || { echo "ERROR: no such directory: $KLIPPER_DIR"; exit 1; }
 [ -f src/stm32/Makefile ] || { echo "ERROR: $KLIPPER_DIR is not a Klipper tree"; exit 1; }

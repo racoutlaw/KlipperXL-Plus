@@ -71,7 +71,8 @@ mark() { if [ "$WEB" = "1" ]; then echo "@@$*"; fi; }
 MODULES="serial_bridge.py xl_puppies.py xl_leds.py xl_side_sensors.py
 xl_tool_fsensor.py xl_dock_sensors.py xl_load_cell.py xl_load_cell_probe.py
 xl_toolchanger.py xl_filament.py xl_wizards.py xl_pa_tuner.py xl_z_memory.py
-xl_status_led.py xl_tool_buttons.py xl_tool_offsets.py xl_fw_check.py xl_display.py"
+xl_status_led.py xl_tool_buttons.py xl_tool_offsets.py xl_fw_check.py
+xl_exclude.py xl_display.py xl_precise_home.py"
 
 echo "=========================================="
 echo " KlipperXL-Plus installer - Prusa XL, 1-5 tools"
@@ -366,6 +367,40 @@ else
         [ "$have" = "0" ] && [ "$inc" != "0" ] && echo "  WARNING: printer.cfg includes kxlplus/tools/t$t.cfg but T$t was not found - Klipper will not start"
     done
 fi
+# Prusa XL+ nozzle wiper (owner 2026-12-13): asked, not guessed - an XL can
+# carry the same parts.  The last answer is the default (xl_wiper.cfg holds
+# the macro or a note), no the first time.  A printer.cfg with its own _KXL_NOZZLE_CLEAN
+# keeps it, and the installer's copy stays out.
+WIPER_CFG="$CONFIG_DIR/kxlplus/xl_wiper.cfg"
+if [ -f "$PCFG" ] && grep -q "^\[gcode_macro _KXL_NOZZLE_CLEAN\]" "$PCFG"; then
+    echo "  nozzle wiper: your printer.cfg has its own _KXL_NOZZLE_CLEAN - left as it is"
+    rm -f "$WIPER_CFG"
+else
+    if [ -f "$WIPER_CFG" ]; then
+        WIPER=no; grep -q "^\[gcode_macro _KXL_NOZZLE_CLEAN\]" "$WIPER_CFG" && WIPER=yes
+    else
+        WIPER=no
+    fi
+    if [ "$YES" = "0" ]; then
+        mark "ASK {\"id\": \"wiper\", \"text\": \"Is Prusa's XL+ nozzle wiper fitted (left of the bed: silicone pad with the metal joint in front)? Now: $WIPER\", \"choices\": [[\"y\", \"Yes - it is fitted\"], [\"n\", \"No - no wiper\"]]}"
+        read -r -p "  Is Prusa's XL+ nozzle wiper fitted (left of the bed)? [y/n, Enter = $WIPER] " ans
+        case "$ans" in y|Y|yes) WIPER=yes ;; n|N|no) WIPER=no ;; esac
+    fi
+    "$PY" "$KXL_DIR/config/tools/kxlplus_config.py" wiper --installed "$WIPER" \
+        --out "$CONFIG_DIR/kxlplus" | sed 's/^/  /'
+fi
+# Dock positions (owner 2026-12-16): the corner bumps put the X/Y zero where
+# stock has it, 1.5 mm in Y from a plain stall home on the test printer, so
+# 25 + 82 x tool / 455 is only a starting point, as on stock: each dock has to
+# be measured before the first pick.  Said at the end of the install until the
+# corner is learned (saved in [save_variables]) and every tool found has its
+# own dock_pos_tN.
+DOCK_TODO=""
+for t in $TOOLS; do
+    { [ -f "$PCFG" ] && grep -qE "^(#\*# )?dock_pos_t$t *[=:]" "$PCFG"; } || DOCK_TODO="$DOCK_TODO T$t"
+done
+grep -q "^xl_home_origin = \[" "$CONFIG_DIR/variables.cfg" 2>/dev/null \
+    || DOCK_TODO=$(for t in $TOOLS; do printf ' T%s' "$t"; done)
 # KlipperScreen's Cooldown leaves the modular bed on unless told (only adds)
 if [ -d "$HOME/KlipperScreen" ]; then
     "$PY" "$KXL_DIR/config/tools/kxlplus_config.py" klipperscreen \
@@ -597,19 +632,31 @@ mark KLIPPER "${state:-no answer}"
 mark FIRMWARE "${FWC:-unknown}"
 mark STEP done
 
+if [ -n "$DOCK_TODO" ]; then
+    cat <<EOF
+
+!!! BEFORE THE FIRST TOOL PICK (a full G28 or a print picks a tool):
+    calibrate the dock positions of:$DOCK_TODO
+    Homing now finds its zero at the frames, as Prusa does. X and Y can be a
+    mm or two from where they were, so a tool may not be picked up until its
+    dock is measured - also a dock you calibrated before this update.
+      1. Console: G28 X Y   (X and Y only; the first time it also learns the
+         corner, about 2 minutes of small taps)
+      2. Macros -> CALIBRATION_WIZARDS -> 5. Dock positions
+EOF
+fi
 cat <<EOF
 
 === Calibrate: Macros -> CALIBRATION_WIZARDS (Mainsail or KlipperScreen) ===
 Guided dialogs; each saves into YOUR printer.cfg.
-WARNING: pick or park problems? Run 5. Dock positions FIRST - every other
-         wizard picks and parks tools.
-In this order:
+WARNING: run 5. Dock positions FIRST, every tool - the other wizards pick and
+         park tools. Then in this order:
   1. Loadcell reference  - every tool (Z homing needs it)
   2. Heater PID          - every tool, each starting cold (optional: Prusa
                            defaults are seeded)
   3. Filament sensors    - every tool: side sensor + tool sensor
   4. Z alignment         - levels the two Z motors against the top frame
-  5. Dock positions      - where each dock really is (optional; one or all)
+  5. Dock positions      - where each dock really is (FIRST; one or all)
   6. Tool offsets        - calibration pin, all tools against T0 (multi-tool)
   7. Input shaper        - T0's accelerometer, X then Y
   8. Pressure advance    - every tool, filament loaded (~6 min each)

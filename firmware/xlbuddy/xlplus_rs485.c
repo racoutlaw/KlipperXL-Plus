@@ -54,12 +54,21 @@ void usb_bulk_in_task(void); // src/generic/usb_cdc.c - flush replies to the hos
 #define POLL_US           100     // timer period while a job is active
 #define QUIET_US          200     // bus silent this long before we transmit
 #define QUIET_MAX_US      3000    // ...but never wait longer than this for it
-#define FRAME_GAP_US      3000    // silence before every frame (Dwarf RTOR is 2.17 ms)
+#define FRAME_GAP_US      1100    // silence before every frame, counted from the
+                                  // last byte on the bus (C1).  C3 (11/30): was
+                                  // 3000 for the Dwarfs' old 500-bit RTOR (2.17 ms);
+                                  // their patch 0011 RTOR is 162 bits = 703 us, so
+                                  // 1100 leaves ~400 us.  Bed (MODBUS 3.5 chars,
+                                  // 152 us) and bootloaders (>= 348 us) are far
+                                  // below.  Exported (RS485_FRAME_GAP_US) so the
+                                  // host can warn about a Dwarf whose RTOR is longer.
 #define TX_MAX_US         20000   // a 260 byte frame takes 11.3 ms at 230400
 #define RX_BYTE_GAP_US    500     // reply complete after this much silence
 #define BRIDGE_FIRST_US   3000    // a Dwarf answers within 3 ms or not at all
 #define BRIDGE_CAP_US     15000   // hard cap on one bridge reply
 #define FRAME_FIRST_US    100000  // bed / bootloader: first byte within 100 ms
+#define BED_FIRST_US      30000   // C2: the modular bed itself (BED_ADDR) - stock
+                                  // MODBUS_READ_TIMEOUT_MS 30 (PuppyModbus.hpp:189)
 #define BOOT_FIRST_US     500000  // bootloader: WRITE/FINALIZE_FLASH, Prusa
                                   // READ_TIMEOUT_FINALIZE_FLASH = 500 ms
                                   // (include/puppies/BootloaderProtocol.hpp:271)
@@ -78,6 +87,9 @@ void usb_bulk_in_task(void); // src/generic/usb_cdc.c - flush replies to the hos
 #define CHUNK             54      // reply bytes per message (Klipper 64 B limit)
 
 enum { JOB_BRIDGE = 1, JOB_MODBUS = 2, JOB_BOOT = 3 };
+// M2 timing counters (rs485_timing): what kind of exchange a job is
+enum { TC_POLL, TC_BLOCK, TC_BED, TC_OTHER, TC_NUM };
+#define BED_ADDR          0x1A    // modular bed (xl_puppies.py ADDR_MODULAR_BED)
 
 // serial_bridge_done status (protocol 2, FACTS.md section 3)
 enum { DONE_OK = 0, DONE_BAD_DWARF = 1, DONE_REFUSED = 2, DONE_TX_FAIL = 5 };
@@ -116,6 +128,21 @@ static struct {
         uint32_t jobs, tx_fail, rx_empty, rx_full, rx_bytes, refused, giveup;
         uint32_t ore, fe, ne, dma_rx_err, dma_tx_err;
     } st;
+    // M2 timing counters (rs485_timing).  They only read the clock at points
+    // the engine already passes; no bus timing depends on them.
+    struct {
+        uint64_t busy, quiet, post;     // ticks: job begin->finish (whole
+                                        // exchange incl. the gap wait),
+                                        // begin->transmit (quiet + frame
+                                        // gap), finish->idle (reply to host)
+        uint32_t t_begin, t_finish;
+        uint8_t cls;                    // TC_* of the running job
+        uint32_t fb_max[TC_NUM];        // first reply byte after TX end
+        uint32_t igap_max[TC_NUM];      // longest silence inside a reply
+        uint32_t none[TC_NUM];          // no reply byte before the timeout
+        uint32_t fb_05[2], fb_1[2], fb_2[2]; // poll / block: first byte
+                                        // later than 0.5 / 1 / 2 ms
+    } tm;
 } rs;
 
 static struct task_wake rs485_wake;
@@ -134,7 +161,9 @@ static struct task_wake rs485_wake;
  * close").  Here the host only queues Klipper blocks per Dwarf
  * (serial_bridge_send) and receives every reply unasked
  * (serial_bridge_read chunks closed by serial_bridge_end).  Bus timing
- * (FRAME_GAP_US, RX_BYTE_GAP_US, ...) is unchanged.
+ * (FRAME_GAP_US, RX_BYTE_GAP_US, ...) was unchanged; since C1 (11/30) the
+ * frame gap counts from the last byte on the bus (job_finish), and since C3
+ * (11/30) it is 1.1 ms (the Dwarfs' RTOR is 703 us, patch 0011).
  *
  * Host commands (protocol 2 commands keep working alongside):
  *   serial_bridge_poll dwarf interval_us  - poll this Dwarf at most this
@@ -173,6 +202,7 @@ struct auto_dwarf {
     uint32_t rate_start, rate_bytes, rate;     // rate in B/s
     // stats (serial_bridge_stats)
     uint32_t polls, sends, drops, full, bytes, gap_max, tx_fail;
+    uint32_t qwait_max;           // M2: longest wait of a queued block (ticks)
 };
 
 static struct {
@@ -285,7 +315,24 @@ job_finish(void)
     tx_dma_stop();
     RS485_USART->CR1 &= ~USART_CR1_TCIE;
     bus_listen();
-    rs.last_frame_end = timer_read_time();
+    // C1 (owner 11/30): the frame gap counts from the last activity on the
+    // bus, as stock counts MINIMAL_PAUSE_BETWEEN_REQUESTS_US from
+    // last_operation_time_us (PuppyBus.cpp:90-103) - not from here, which
+    // is RX_BYTE_GAP_US after a reply's last byte or BRIDGE_FIRST_US after
+    // an unanswered poll.  In RX that is last_rx_change: the tick that saw
+    // the last reply byte (at most POLL_US late, so the silence is never
+    // shorter than FRAME_GAP_US), or the end of our own TX (set by the TC
+    // irq) when nothing came back.  A wedged TX keeps "now".  Every Dwarf
+    // still sees >= FRAME_GAP_US of silence before the next frame (RTOR
+    // 703 us since C3); a reply cannot start later than ~2.64 ms after a poll
+    // (patch 0004 window, measured max first byte 2.72 ms incl. the tick)
+    // and the 3 ms first-byte wait is unchanged.
+    uint32_t now = timer_read_time();
+    rs.last_frame_end = rs.state == ST_RX ? rs.last_rx_change : now;
+    rs.tm.busy += now - rs.tm.t_begin;
+    rs.tm.t_finish = now;
+    if (!rs.rx_len && !rs.tx_failed)
+        rs.tm.none[rs.tm.cls]++;
     rs.state = ST_DONE;
     sched_wake_task(&rs485_wake);
 }
@@ -297,6 +344,7 @@ job_transmit(void)
     struct job *j = rs.active;
     rs.state = ST_TX;
     rs.phase_start = timer_read_time();
+    rs.tm.quiet += rs.phase_start - rs.tm.t_begin;
     // Receiver off while we drive the bus: no echo of our own bytes
     // (same order as Prusa HAL_RS485.cpp:196-198 / 249-252).
     RS485_USART->CR1 &= ~USART_CR1_RE;
@@ -325,6 +373,31 @@ USART3_IRQHandler(void)
         rs.last_rx_count = 0;
         rs.phase_start = rs.last_rx_change = timer_read_time();
         rs.state = ST_RX;
+    }
+}
+
+// M2: a reply's byte count moved (timer context, before last_rx_* update).
+// Resolution is the POLL_US tick: a gap reads up to 100 us long.
+static void
+tm_rx_change(uint32_t now)
+{
+    uint8_t c = rs.tm.cls;
+    if (!rs.last_rx_count) {
+        uint32_t fb = now - rs.phase_start;
+        if (fb > rs.tm.fb_max[c])
+            rs.tm.fb_max[c] = fb;
+        if (c <= TC_BLOCK) {
+            if (fb > timer_from_us(500))
+                rs.tm.fb_05[c]++;
+            if (fb > timer_from_us(1000))
+                rs.tm.fb_1[c]++;
+            if (fb > timer_from_us(2000))
+                rs.tm.fb_2[c]++;
+        }
+    } else {
+        uint32_t gap = now - rs.last_rx_change;
+        if (gap > rs.tm.igap_max[c])
+            rs.tm.igap_max[c] = gap;
     }
 }
 
@@ -372,6 +445,7 @@ rs485_event(struct timer *t)
     case ST_RX: {
         uint16_t count = rs.rx_max - RX_STREAM->NDTR;
         if (count != rs.last_rx_count) {
+            tm_rx_change(now);
             rs.last_rx_count = count;
             rs.last_rx_change = now;
             if (count - rs.rx_sent >= CHUNK)
@@ -407,7 +481,17 @@ job_begin(struct job *j)
         rs.cap_us = BRIDGE_CAP_US;
         rs.rx_max = BRIDGE_RX_MAX;
     } else {
-        rs.first_byte_us = j->kind == JOB_BOOT ? BOOT_FIRST_US : FRAME_FIRST_US;
+        // C2 (owner 11/30): a silent bed holds the bus 30 ms, not 100 ms, as
+        // in stock.  Only frames to the bed's own MODBUS address - the
+        // SET_ADDRESS broadcast (0x00) and the XL+ probe (0x13) keep 100 ms,
+        // bootloader frames 500 ms.  Measured 11/30: the bed's first byte
+        // came within 0.53 ms (idle, prints, power-up), never later.
+        if (j->kind == JOB_BOOT)
+            rs.first_byte_us = BOOT_FIRST_US;
+        else if (j->kind == JOB_MODBUS && j->tx[0] == BED_ADDR)
+            rs.first_byte_us = BED_FIRST_US;
+        else
+            rs.first_byte_us = FRAME_FIRST_US;
         rs.cap_us = FRAME_CAP_US;
         rs.rx_max = RX_MAX;
     }
@@ -416,6 +500,12 @@ job_begin(struct job *j)
     rs.rx_len = rs.rx_sent = 0;
     rs.state = ST_QUIET;
     rs.phase_start = rs.last_rx_change = timer_read_time();
+    rs.tm.t_begin = rs.phase_start;
+    if (j->kind == JOB_BRIDGE)
+        rs.tm.cls = j->tx_len == 2 && j->tx[1] == 0x7e ? TC_POLL : TC_BLOCK;
+    else
+        rs.tm.cls = j->kind == JOB_MODBUS && j->tx[0] == BED_ADDR
+                    ? TC_BED : TC_OTHER;
     timer_start(POLL_US);
 }
 
@@ -545,6 +635,9 @@ auto_start(void)
     j->tx[0] = 0x80 | (best + 1);
     if (a->count) {
         uint8_t h = a->head;
+        uint32_t qw = now - a->queued_at[h];
+        if (qw > a->qwait_max)
+            a->qwait_max = qw;
         memcpy(&j->tx[1], a->blk[h], a->len[h]);
         j->tx_len = 1 + a->len[h];
         au.active_flags = a->flags[h];
@@ -747,6 +840,7 @@ rs485_task(void)
     }
     au.active_dwarf = 0;
     rs.active = NULL;
+    rs.tm.post += timer_read_time() - rs.tm.t_finish;
     rs.state = ST_IDLE;
     job_start_next();
     irq_enable();
@@ -766,6 +860,9 @@ DECL_CONSTANT("SERIAL_BRIDGE_PROTOCOL", 3);
 // without this constant would read 0x80|n as "serve nobody"
 DECL_CONSTANT("SERIAL_BRIDGE_SENDS_ONLY", 1);
 DECL_CONSTANT("RS485_FRAME_PROTOCOL", 1);
+// C3: the frame gap every Dwarf's RTOR (its RS485_RTOR_BITS) must fit in -
+// xl_fw_check.py compares them at every start
+DECL_CONSTANT("RS485_FRAME_GAP_US", FRAME_GAP_US);
 
 // Bridge: stage the first part of a Klipper block for a Dwarf (<= 48 B)
 void
@@ -969,6 +1066,72 @@ command_rs485_stats(uint32_t *args)
           , (uint8_t)!!(GPIOG->ODR & (1 << 1)), RX_STREAM->NDTR);
 }
 DECL_COMMAND_FLAGS(command_rs485_stats, HF_IN_SHUTDOWN, "rs485_stats");
+
+// M2 timing counters, ONE message per call (part 0-3): a read never puts
+// more than one extra message into the 192 B USB transmit buffer that the
+// bridge replies share.  Sums and counts keep running (the host takes
+// differences; the us sums wrap every 71 min); the maxima restart when their
+// part is read.  Allowed in shutdown, like rs485_stats.
+static uint32_t
+tm_us(uint64_t ticks)
+{
+    return (uint32_t)(ticks / timer_from_us(1));
+}
+
+void
+command_rs485_timing(uint32_t *args)
+{
+    uint8_t part = args[0];
+    uint32_t v[9];
+    irqstatus_t flag = irq_save();
+    if (part == 0) {
+        v[0] = tm_us(rs.tm.busy);
+        v[1] = tm_us(rs.tm.quiet);
+        v[2] = tm_us(rs.tm.post);
+        for (int c = 0; c < TC_NUM; c++) {
+            v[3 + c] = tm_us(rs.tm.fb_max[c]);
+            rs.tm.fb_max[c] = 0;
+        }
+    } else if (part == 1) {
+        v[0] = rs.tm.fb_05[TC_POLL];
+        v[1] = rs.tm.fb_1[TC_POLL];
+        v[2] = rs.tm.fb_2[TC_POLL];
+        v[3] = rs.tm.fb_05[TC_BLOCK];
+        v[4] = rs.tm.fb_1[TC_BLOCK];
+        v[5] = rs.tm.fb_2[TC_BLOCK];
+        v[6] = rs.tm.none[TC_POLL];
+        v[7] = rs.tm.none[TC_BLOCK];
+        v[8] = rs.tm.none[TC_BED];
+    } else if (part == 2) {
+        for (int c = 0; c < TC_NUM; c++) {
+            v[c] = tm_us(rs.tm.igap_max[c]);
+            rs.tm.igap_max[c] = 0;
+        }
+        v[4] = rs.tm.none[TC_OTHER];
+    } else {
+        for (int i = 0; i < NUM_DWARFS; i++) {
+            v[i] = tm_us(au.d[i].qwait_max);
+            au.d[i].qwait_max = 0;
+        }
+    }
+    irq_restore(flag);
+    if (part == 0)
+        sendf("rs485_timing_a busy_us=%u quiet_us=%u post_us=%u fb_poll=%u"
+              " fb_blk=%u fb_bed=%u fb_oth=%u"
+              , v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+    else if (part == 1)
+        sendf("rs485_timing_b fb05_poll=%u fb1_poll=%u fb2_poll=%u"
+              " fb05_blk=%u fb1_blk=%u fb2_blk=%u none_poll=%u none_blk=%u"
+              " none_bed=%u", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]
+              , v[8]);
+    else if (part == 2)
+        sendf("rs485_timing_c igap_poll=%u igap_blk=%u igap_bed=%u"
+              " igap_oth=%u none_oth=%u", v[0], v[1], v[2], v[3], v[4]);
+    else
+        sendf("rs485_timing_d qw1=%u qw2=%u qw3=%u qw4=%u qw5=%u"
+              , v[0], v[1], v[2], v[3], v[4]);
+}
+DECL_COMMAND_FLAGS(command_rs485_timing, HF_IN_SHUTDOWN, "rs485_timing part=%c");
 
 /****************************************************************
  * Init / shutdown

@@ -26,13 +26,14 @@ Sources: Prusa-Firmware-Buddy 6.4.0; released KlipperXL @1b681b3.
 | 7 | Input shaper: X then Y, T0's accelerometer | `shaper` | released macros + Klipper's lis3dh on the tool board |
 | 8 | Pressure advance, every tool, filament loaded (~6 min each) | `pa` | released PA tuner + analyser (pa_analysis/) |
 
-⚠ **Pick or park problems? Run 5. Dock positions first** - every other
-wizard picks and parks tools (owner 10/13: the order stays stock's, with this
-warning - the wizard menu says it too).
+⚠ **Run 5. Dock positions first, every tool** (`G28 X Y`, then the wizard) -
+every other wizard picks and parks tools, and with the corner bumps a dock
+that was not measured can be a mm or two off (owner 2026-12-16; 10/13: the
+numbers stay in stock's order, with this warning - the menu says it too).
 
 Then the first layer per tool: babystep while printing, then Save in
 Mainsail (no wizard). Docks start at the stock Prusa XL positions until the
-`docks` wizard (or the console `DOCK_CAL [DOCK=n]`) measures them. Not included:
+`docks` wizard (or the console `DOCK_CALIBRATE [DOCK=n]`) measures them. Not included:
 gearbox alignment (done once on stock firmware, nothing in KlipperXL-Plus
 changes it), phase stepping (Klipper has no equivalent), and Prusa's
 fan/axis/heater self-tests.
@@ -78,8 +79,7 @@ End: list positions, "Run SAVE_CONFIG".
 ### KlipperXL-Plus changes (built 10/12, xl_toolchanger.py + xl_wizards `docks`)
 Ported from the release @1e677ba (l.6361-7013) - its steps, texts, moves and
 maths - owner 10/12: "just like the klipperxl version only changing what
-needs to be changed".  Console: `DOCK_CAL [DOCK=n]` (released wrapper, in
-xl_macros.cfg) or `DOCK_CALIBRATE`, then DOCK_CAL_CONTINUE / DOCK_CAL_ABORT;
+needs to be changed".  Console: `DOCK_CALIBRATE [DOCK=n]`, then DOCK_CAL_CONTINUE / DOCK_CAL_ABORT;
 `DOCK_POSITIONS` lists them.
 - Wizard `docks`: each step's released text in a dialog, Continue =
   DOCK_CAL_CONTINUE, Cancel = DOCK_CAL_ABORT; at the end Save (SAVE_CONFIG)

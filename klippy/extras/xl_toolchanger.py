@@ -13,6 +13,7 @@
 #   XL_PICK TOOL=<0-4>    XL_PARK    SET_Z_DATUM_TOOL TOOL=<n> SINGLE=<0|1>
 #   NOZZLE_LEDS [STATE=ON|OFF|ALWAYS] [TOOL=<n>]   nozzle lights (Tn_light)
 #   XL_ALIGN_LOCKS HOME_X= HOME_Y= [X= Y=]   stock G28 lock alignment
+#   XL_HOME_MOVE_BACK AXIS=X|Y   stock homeaxis(): 3 mm off before X/Y home
 #                                  ([homing_override] runs it)
 #
 # Tool offsets as released KlipperXL applied them (reference
@@ -93,6 +94,7 @@ MOVE_BACK_BEFORE_HOMING_DISTANCE = 3.0
 HOMING_MAX_ATTEMPTS = 10
 HOME_INVERT_DIFF = 1.0      # axis_home_invert_min/max_diff: -1 .. +1 mm
 HOMING_BACKOFF_POST_MM = 2.0
+FRONT_BACKOFF_MM = 10.0        # align_locks: off the front frame again
 TRAVEL_MOVE_MM_S = 400.0    # toolchanger_utils.h (SLOW_MOVE_MM_S 50 = SLOW_SPEED)
 # After the right edge bump the way back to the left frame is the whole X
 # width; less than this and the two hits were not the right edge
@@ -249,6 +251,9 @@ class XLToolchanger:
         self.gcode.register_command(
             "DOCK_CALIBRATE", self.cmd_DOCK_CALIBRATE,
             desc="Interactive dock position calibration [DOCK=n]")
+        self.gcode.register_command(
+            "XL_HOME_MOVE_BACK", self.cmd_XL_HOME_MOVE_BACK,
+            desc=self.cmd_XL_HOME_MOVE_BACK_help)
         self.gcode.register_command(
             "XL_ALIGN_LOCKS", self.cmd_XL_ALIGN_LOCKS,
             desc="Stock G28 step: bump the right edge to align the tool"
@@ -864,6 +869,24 @@ class XLToolchanger:
                      - MOVE_BACK_BEFORE_HOMING_DISTANCE, None, None],
                     HOMING_FEEDRATE_XY)
                 toolhead.wait_moves()
+    # Stock homeaxis() (Prusa 8.0.3 motion.cpp l.1239-1247, MOVE_BACK_BEFORE_
+    # HOMING on in Configuration_XL.h l.342-344): before EVERY X or Y homing
+    # move, a homing move of MOVE_BACK_BEFORE_HOMING_DISTANCE (3 mm) away from
+    # that axis' endstop at the homing feedrate - axis_home_dir * -3, and
+    # X_HOME_DIR = Y_HOME_DIR = -1, so 3 mm towards +X / +Y; it stops on the
+    # stall like any homing move.  A head left against the frame (owner
+    # 2026-12-13: parked over the wiper at X -6.45, 1.5 mm from the left
+    # frame, a hard bump on the next home) then gets its run-up, as on stock.
+    # [homing_override] and xl_precise_home's re-home call it right before
+    # each G28 X0 / G28 Y0, with the stall detection already set up.
+    cmd_XL_HOME_MOVE_BACK_help = ("Stock: before an X or Y home, 3 mm away from"
+                                  " that axis' endstop (stops on a stall)")
+    def cmd_XL_HOME_MOVE_BACK(self, gcmd):
+        axis = gcmd.get('AXIS').upper()
+        if axis not in ('X', 'Y'):
+            raise gcmd.error("XL_HOME_MOVE_BACK: AXIS must be X or Y")
+        self._homing_move_rel('XY'.index(axis), MOVE_BACK_BEFORE_HOMING_DISTANCE,
+                              HOMING_FEEDRATE_XY, must_trigger=False)
     def _tool_on_carriage(self):
         """Why the locks must not be bumped, or None.  align_locks(): with a
         tool picked "It would catapult picked dwarf"."""
@@ -893,8 +916,27 @@ class XLToolchanger:
             toolhead.manual_move([X_MAX_POS, 0., None], TRAVEL_MOVE_MM_S)
         else:
             # "A bit back in case the carriage is near tool"
-            self._homing_move_rel(1, SAFE_Y_WITHOUT_TOOL - DOCK_Y,
-                                  HOMING_FEEDRATE_XY, must_trigger=False)
+            away = SAFE_Y_WITHOUT_TOOL - DOCK_Y
+            moved = self._homing_move_rel(1, away, HOMING_FEEDRATE_XY,
+                                          must_trigger=False)
+            if moved < abs(away) - .5:
+                # Stock (toolchanger_xl.cpp, 6.10.3 and later): "If we hit
+                # something, it means we're at the front of the printer.
+                # Back of a bit, otherwise we'll be sliding on the front
+                # edge, falsely triggering Y endstops during the X move".
+                # Without it a G28 with the head left near the front frame
+                # and its position unknown ended in "No trigger on stepper_x
+                # after full movement" (owner 12/10: "once in a blue moon";
+                # made to happen from X10 Y12)
+                back = self._homing_move_rel(1, FRONT_BACKOFF_MM,
+                                             HOMING_FEEDRATE_XY,
+                                             must_trigger=False)
+                if back < FRONT_BACKOFF_MM - .5:
+                    raise gcmd.error("Toolchanger lock alignment: the Y axis"
+                                     " hit something both ways - check"
+                                     " nothing blocks the carriage")
+                logging.info("xl_toolchanger: front frame after %.1f mm,"
+                             " backed off", moved)
         toolhead.wait_moves()
         self._home_x_inverted(gcmd)          # "Bump right edge"
         # "Return to left edge before homing": stock sets X = X_MAX_POS and

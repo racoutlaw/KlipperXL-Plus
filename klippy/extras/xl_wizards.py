@@ -834,9 +834,9 @@ class XLWizards:
     def _menu(self):
         self.expect = {}
         # owner 10/13: the order stays stock's, with this warning
-        self._prompt("Choose a calibration. Pick or park problems? Run Dock"
-                     " positions first - every other calibration picks and"
-                     " parks tools.", buttons=[
+        self._prompt("Choose a calibration. Run Dock positions first, every"
+                     " tool - every other calibration picks and parks"
+                     " tools.", buttons=[
             (title, "XL_WIZARD NAME=%s" % (name,), "primary")
             for name, title, _ in WIZARDS],
             footer=[("Close", "XL_WIZARD_CANCEL", "secondary")],

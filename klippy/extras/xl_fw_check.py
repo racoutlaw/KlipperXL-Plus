@@ -36,6 +36,14 @@
 import logging, os, socket, subprocess
 
 CONSTANT = 'KXLPLUS_FW'
+# C3 (owner 2026-11-30): a Dwarf that hears a frame for another tool mutes
+# until its receiver timeout (RTOR) sees silence; the XLBuddy's gap between
+# frames must be longer, or under load that Dwarf can miss its own address.
+# Firmware from before C3 exports neither: XLBuddy gap 3000 us, RTOR 500 bits.
+GAP_CONST, RTOR_CONST = 'RS485_FRAME_GAP_US', 'RS485_RTOR_BITS'
+LEGACY_GAP_US, LEGACY_RTOR_BITS = 3000, 500
+BIT_US = 1000000. / 230400
+GAP_MARGIN_US = 200.         # silence beyond the longest RTOR, at least
 # what an update from Mainsail cannot do by itself (install_kxlplus.sh [5b])
 INSTALLER_PATHS = ['config', 'firmware', 'pa_analysis',
                    'scripts/install_kxlplus.sh']
@@ -69,6 +77,7 @@ class XLFwCheck:
             config.get('build_dir', '~/kxlplus-build'))
         self.boards = {}
         self.outdated = []
+        self.timing_bad = []
         self.checked = False
         self.update_pending = []
         self.printer.register_event_handler("klippy:connect", self._connect)
@@ -91,10 +100,17 @@ class XLFwCheck:
                 label, kind = 'T' + short[len('dwarf_t'):], 'dwarf'
             else:
                 continue
+            consts = mcu.get_constants()
             boards[label] = {'mcu': short, 'kind': kind,
-                             'fw': mcu.get_constants().get(CONSTANT),
-                             'built': built[kind]}
+                             'fw': consts.get(CONSTANT),
+                             'built': built[kind],
+                             'gap_us': consts.get(GAP_CONST, LEGACY_GAP_US)
+                             if kind == 'xlbuddy' else None,
+                             'rtor_bits': consts.get(RTOR_CONST,
+                                                     LEGACY_RTOR_BITS)
+                             if kind == 'dwarf' else None}
         self.boards = boards
+        self._check_bus_timing(boards)
         for label, b in sorted(boards.items()):
             logging.info("xl_fw_check: %s runs %s, last build %s", label,
                          b['fw'] or "firmware without an ID", b['built'])
@@ -107,6 +123,23 @@ class XLFwCheck:
         order = sorted(boards, key=lambda lb: (lb != 'XLBuddy', lb))
         self.outdated = [lb for lb in order
                          if boards[lb]['fw'] != boards[lb]['built']]
+    # ---- 1b. the tools' receiver timeout against the XLBuddy's frame gap --
+    def _check_bus_timing(self, boards):
+        xl = boards.get('XLBuddy')
+        if xl is None:
+            return
+        gap = float(xl['gap_us'])
+        self.timing_bad = []
+        for label, b in sorted(boards.items()):
+            if b['kind'] != 'dwarf':
+                continue
+            need = float(b['rtor_bits']) * BIT_US + GAP_MARGIN_US
+            if need > gap:
+                self.timing_bad.append(label)
+            logging.info("xl_fw_check: %s RTOR %s bits (%.0f us) - XLBuddy"
+                         " frame gap %.0f us%s", label, b['rtor_bits'],
+                         float(b['rtor_bits']) * BIT_US, gap,
+                         " - TOO SHORT" if need > gap else "")
     # ---- 2. an update from Mainsail that needs the installer ---------------
     def _check_update(self):
         cfg = self.printer.get_start_args().get('config_file', '')
@@ -141,6 +174,12 @@ class XLFwCheck:
         self._check_boards()
         self._check_update()
         msgs = []
+        if self.timing_bad:
+            msgs.append("%s still wait(s) longer for bus silence than the"
+                        " XLBuddy leaves between messages - those tools can"
+                        " miss commands; do not print until their firmware"
+                        " matches the XLBuddy's"
+                        % (", ".join(self.timing_bad),))
         if self.outdated:
             msgs.append("the firmware on %s is not the one this KlipperXL-Plus"
                         " needs" % (", ".join(self.outdated),))
@@ -153,6 +192,7 @@ class XLFwCheck:
                 % ("; ".join(msgs), how_to_start()))
     def get_status(self, eventtime):
         return {'checked': self.checked, 'outdated': list(self.outdated),
+                'timing_bad': list(self.timing_bad),
                 'boards': self.boards,
                 'update_pending': list(self.update_pending)}
 

@@ -118,8 +118,8 @@ by step dialogs, each saving into your own `printer.cfg`:
 | Input shaper | X then Y with T0's accelerometer; you see the result and choose to save |
 | Pressure advance | every tool, filament loaded; Save, a finer sweep, or Discard |
 
-⚠ **Pick or park problems? Run Dock positions first** - every other wizard
-picks and parks tools.
+⚠ **Run Dock positions first, every tool** (`G28 X Y`, then the wizard) -
+every other wizard picks and parks tools.
 
 ### Filament handling like stock Prusa
 - load, unload and autoload go to the **front of the bed** first, where the
@@ -202,10 +202,10 @@ Step by step, with pictures: **[docs/INSTALL.md](docs/INSTALL.md)**.
 |---|---|
 | `T0` - `T4` | change tool: park, pick, the tool's offset, PA and print fan |
 | `PICK_TOOL T=` / `PARK_TOOL` | pick / park a tool (homes X/Y first if needed) |
-| `G28` | home all - X/Y, then Z with T0's loadcell |
+| `G28` | home all - X/Y (with stock's corner bumps), then Z with T0's loadcell; `G28 C` learns the corner again, `G28 I` without the bumps |
 | `CALIBRATION_WIZARDS` | the guided calibrations |
 | `CALIBRATE_TOOL_OFFSETS` | tool offsets on the calibration pin |
-| `DOCK_CAL [DOCK=n]` | dock position calibration; `DOCK_POSITIONS` lists them |
+| `DOCK_POSITIONS` | lists the dock positions (measure them: `CALIBRATION_WIZARDS`, Dock positions) |
 | `PRUSA_Z_LEVEL` | Z alignment (loud - the bed goes up into the frame) |
 | `PA_TUNE_T0` - `PA_TUNE_T4` | measure one tool's pressure advance, end to end |
 | `GET_TOOL_PA` / `SET_TOOL_PA TOOL= K=` / `SAVE_TOOL_PA TOOL= K=` | per-tool pressure advance |
@@ -288,7 +288,7 @@ itself, and the printer is back to normal - only the appendix stays broken.
 - Calibrations and tests **refuse to run during a print** (a paused print
   too): the wizards, `CALIBRATE_INPUT_SHAPER`, `TEST_RESONANCES_X` / `_Y`,
   `CALIBRATE_PA` / `CALIBRATE_PA_FINE` and the `PA_TUNE_Tn` that use them,
-  `DOCK_CAL` / `DOCK_CALIBRATE`, `PRUSA_Z_LEVEL` / `STALLGUARD_Z_ALIGN`, and
+  `DOCK_CALIBRATE`, `PRUSA_Z_LEVEL` / `STALLGUARD_Z_ALIGN`, and
   `PARK_TOOL`. If you add your own macro that homes, probes or changes tools,
   start it with `_ASSERT_NOT_PRINTING WHAT=<YOUR_MACRO>`.
 - **Z+ = bed down (safe), Z- = bed up.**

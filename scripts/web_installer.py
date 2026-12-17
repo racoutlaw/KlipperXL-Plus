@@ -377,10 +377,13 @@ function viewFor() {
       + '</p><p><a href="http://' + location.hostname + '/" target="_blank">'
       + 'Open Mainsail</a>, then calibrate: <b>Macros &rarr; CALIBRATION_WIZARDS'
       + '</b>, in this order: loadcell reference, heater PID, filament sensors,'
-      + ' Z alignment, dock positions (optional), tool offsets, input shaper,'
+      + ' Z alignment, dock positions, tool offsets, input shaper,'
       + ' pressure advance.</p>'
-      + '<p><b class="badc">Pick or park problems?</b> Run dock positions'
-      + ' first - every other calibration picks and parks tools.</p>'
+      + '<p><b class="badc">Dock positions come first, every tool:</b> type'
+      + ' <b>G28 X Y</b> in the console, then run Dock positions, before'
+      + ' anything picks a tool. Homing now finds its zero at the frames, as'
+      + ' Prusa does, so a dock that was never measured, or was measured'
+      + ' before this update, can be a mm or two off.</p>'
       + '<p style="color:var(--dim)">This page stops by itself in 15 minutes.'
       + '</p></div>';
   }

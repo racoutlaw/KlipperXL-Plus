@@ -241,8 +241,10 @@ on KlipperScreen: set it there like any heater.
 In Mainsail (or KlipperScreen): **Macros → CALIBRATION_WIZARDS**. Each wizard
 is a guided dialog and saves into your `printer.cfg`. Run them in this order:
 
-> ⚠ **Pick or park problems? Run 5. Dock positions first** - every other
-> wizard picks and parks tools.
+> ⚠ **Run 5. Dock positions first, every tool** - type `G28 X Y` in the
+> console, then the wizard, before anything picks a tool. Homing finds its
+> zero at the frames, as Prusa does, so each printer's docks have to be
+> measured; every other wizard picks and parks tools.
 
 1. **Loadcell reference** - every tool (Z homing needs it)
 2. **Heater PID** - every tool, each starting cold (optional: Prusa defaults
@@ -251,8 +253,7 @@ is a guided dialog and saves into your `printer.cfg`. Run them in this order:
 4. **Z alignment** - levels the two Z motors against the top frame
 5. **Dock positions** - measures where each dock really is (one dock or all);
    needs the dock pins out and the pillar screws loosened, the wizard says
-   when. Optional on a printer whose docks pick and park cleanly; run it for
-   a dock that was knocked or rebuilt
+   when. Run it again for a dock that was knocked or rebuilt
 6. **Tool offsets** - calibration pin, all tools against T0 (multi-tool)
 7. **Input shaper** - T0's accelerometer, X then Y
 8. **Pressure advance** - every tool, filament loaded (about 6 minutes each)
